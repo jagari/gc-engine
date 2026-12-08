@@ -1,0 +1,327 @@
+GameChannel: IDXGIOutput::WaitForVBlank waits for the display's next refresh.
+
+It returned S_OK at once, so Chromium (Steam's UI, ANGLE on D3D11) paced frames with a
+free-running timer instead of the display. winemetal gains WMTWaitForVBlank (unix call 132):
+CADisplayLink at the display's maximum rate on macOS 14+ (CVDisplayLink is capped at 60 Hz for
+x86_64 processes under Rosetta), CVDisplayLink before. Measured: 0 ms -> ~120 Hz on a 120 Hz display.
+---
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+index 43acbd0..8d6f241 100644
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -139,10 +139,8 @@ class MTLDXGIOutputImpl : public MTLDXGIOutput {
+ public:
+   MTLDXGIOutputImpl(IMTLDXGIAdapter *adapter, HMONITOR monitor, DxgiOptions &options)
+       : adapter_(adapter), monitor_(monitor), options_(options) {
+-    WMTGetDisplayDescription(monitor_ == wsi::getDefaultMonitor()
+-                                 ? WMTGetPrimaryDisplayId()
+-                                 : WMTGetSecondaryDisplayId(),
+-                             &native_desc_);
++    display_id_ = monitor_ == wsi::getDefaultMonitor() ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId();
++    WMTGetDisplayDescription(display_id_, &native_desc_);
+     for (uint32_t i = 0; i < DXMT_GAMMA_CP_COUNT; i++) {
+       gamma_ramp_.red[i] = gamma_ramp_.green[i] = gamma_ramp_.blue[i] =
+           float(i) / float(DXMT_GAMMA_CP_COUNT - 1);
+@@ -276,7 +274,13 @@ public:
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+-  WaitForVBlank() final { return S_OK; }
++  WaitForVBlank() final {
++    // GameChannel: block until the display's next refresh, like Windows. Returning at once made
++    // Chromium (Steam's UI) pace frames with a free-running timer instead of the display.
++    if (!WMTWaitForVBlank(display_id_, 100))
++      Sleep(1);
++    return S_OK;
++  }
+ 
+   HRESULT
+   STDMETHODCALLTYPE
+@@ -637,6 +641,7 @@ private:
+   Com<IMTLDXGIAdapter> adapter_ = nullptr;
+   HMONITOR monitor_ = nullptr;
+   WMTDisplayDescription native_desc_;
++  uint32_t display_id_ = 0;
+   DxgiOptions &options_;
+   DXMTGammaRamp gamma_ramp_;
+ };
+diff --git a/src/winemetal/unix/meson.build b/src/winemetal/unix/meson.build
+index 3f20c2b..e6b2c60 100644
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -18,7 +18,7 @@ winemetal_unix_ld_args = [
+   winemac_so, ntdll_so,
+   '-weak_framework', 'CoreFoundation', '-weak_framework', 'Metal',
+   '-framework', 'MetalFX', '-weak_framework', 'Foundation',
+-  '-weak_framework', 'CoreGraphics', '-weak_framework', 'QuartzCore',
++  '-weak_framework', 'CoreGraphics', '-weak_framework', 'QuartzCore', '-weak_framework', 'CoreVideo',
+   '-weak_framework', 'ColorSync',  '-weak_framework', 'Cocoa',
+   '-lsqlite3',
+ ]
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 4744692..aa64c8c 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6,6 +6,10 @@
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
++#import <CoreVideo/CoreVideo.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <sys/time.h>
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
+@@ -2152,6 +2156,204 @@ _MetalLayer_setColorSpace(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* GameChannel: IDXGIOutput::WaitForVBlank backed by the display's real refresh.
++ * Chromium (Steam's UI) paces its frames with WaitForVBlank and falls back to a free-running timer
++ * when the call returns at once. macOS 14+: CADisplayLink with a preferred rate at the display's
++ * maximum (CVDisplayLink is capped at 60 Hz for x86_64 processes under Rosetta, even on 120 Hz
++ * ProMotion displays). Older systems: CVDisplayLink. One link per display, running on a private
++ * thread, paused after a second without waiters. */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++static NSScreen *GetNSScreenForDisplayID(CGDirectDisplayID display_id);
++
++struct gc_vblank {
++  CGDirectDisplayID display;
++  CVDisplayLinkRef cv_link;
++  CADisplayLink *ca_link;
++  pthread_mutex_t mutex;
++  pthread_cond_t cond;
++  uint64_t count;
++  uint64_t last_wait;
++};
++static struct gc_vblank gc_vblanks[8];
++static unsigned gc_vblank_count;
++static pthread_mutex_t gc_vblank_lock = PTHREAD_MUTEX_INITIALIZER;
++static CFRunLoopRef gc_vblank_runloop;
++
++static uint64_t
++gc_ticks_per_second(void) {
++  static uint64_t ticks;
++  if (!ticks) {
++    mach_timebase_info_data_t tb;
++    mach_timebase_info(&tb);
++    ticks = 1000000000ull * tb.denom / tb.numer;
++  }
++  return ticks;
++}
++
++/* Counts a refresh; returns true when nobody waited for a second (the link may pause). */
++static bool
++gc_vblank_tick(struct gc_vblank *v) {
++  bool idle;
++  pthread_mutex_lock(&v->mutex);
++  v->count++;
++  idle = mach_absolute_time() > v->last_wait + gc_ticks_per_second();
++  pthread_cond_broadcast(&v->cond);
++  pthread_mutex_unlock(&v->mutex);
++  return idle;
++}
++
++@interface GCVBlankTarget : NSObject {
++@public
++  struct gc_vblank *vblank;
++}
++- (void)tick:(CADisplayLink *)link;
++@end
++
++@implementation GCVBlankTarget
++- (void)tick:(CADisplayLink *)link {
++  if (gc_vblank_tick(vblank))
++    link.paused = YES;
++}
++@end
++
++static void *
++gc_vblank_thread(void *arg) {
++  @autoreleasepool {
++    CFRunLoopRef *out = arg;
++    /* A source keeps the run loop alive while no link is attached yet. */
++    CFRunLoopSourceContext ctx = {0};
++    CFRunLoopSourceRef keepalive = CFRunLoopSourceCreate(NULL, 0, &ctx);
++    CFRunLoopAddSource(CFRunLoopGetCurrent(), keepalive, kCFRunLoopCommonModes);
++    pthread_mutex_lock(&gc_vblank_lock);
++    *out = CFRunLoopGetCurrent();
++    CFRetain(*out);
++    pthread_mutex_unlock(&gc_vblank_lock);
++    CFRunLoopRun();
++  }
++  return NULL;
++}
++
++static CVReturn
++gc_vblank_cv_callback(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *output, CVOptionFlags flags_in,
++                      CVOptionFlags *flags_out, void *context) {
++  struct gc_vblank *v = context;
++  if (gc_vblank_tick(v)) {
++    /* CVDisplayLinkStop must not run on the link's own thread. */
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      pthread_mutex_lock(&v->mutex);
++      if (mach_absolute_time() > v->last_wait + gc_ticks_per_second())
++        CVDisplayLinkStop(v->cv_link);
++      pthread_mutex_unlock(&v->mutex);
++    });
++  }
++  return kCVReturnSuccess;
++}
++
++static bool
++gc_vblank_create_ca(struct gc_vblank *v) API_AVAILABLE(macos(14.0)) {
++  if (!gc_vblank_runloop) {
++    pthread_t thread;
++    CFRunLoopRef loop = NULL;
++    pthread_mutex_unlock(&gc_vblank_lock);
++    if (pthread_create(&thread, NULL, gc_vblank_thread, &loop)) {
++      pthread_mutex_lock(&gc_vblank_lock);
++      return false;
++    }
++    pthread_detach(thread);
++    for (int i = 0; i < 1000; i++) {
++      pthread_mutex_lock(&gc_vblank_lock);
++      bool ready = loop != NULL;
++      pthread_mutex_unlock(&gc_vblank_lock);
++      if (ready) break;
++      usleep(1000);
++    }
++    pthread_mutex_lock(&gc_vblank_lock);
++    if (!loop) return false;
++    if (!gc_vblank_runloop) gc_vblank_runloop = loop;
++  }
++  NSScreen *screen = GetNSScreenForDisplayID(v->display);
++  if (!screen) screen = [NSScreen mainScreen];
++  if (!screen) return false;
++  GCVBlankTarget *target = [[GCVBlankTarget alloc] init];
++  target->vblank = v;
++  CADisplayLink *link = [screen displayLinkWithTarget:target selector:@selector(tick:)];
++  [target release];
++  if (!link) return false;
++  float max_rate = screen.maximumFramesPerSecond > 0 ? (float)screen.maximumFramesPerSecond : 60.0f;
++  link.preferredFrameRateRange = CAFrameRateRangeMake(max_rate, max_rate, max_rate);
++  link.paused = YES;
++  v->ca_link = [link retain];
++  CFRunLoopPerformBlock(gc_vblank_runloop, kCFRunLoopCommonModes, ^{
++    [v->ca_link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
++  });
++  CFRunLoopWakeUp(gc_vblank_runloop);
++  return true;
++}
++
++static struct gc_vblank *
++gc_vblank_for_display(CGDirectDisplayID display) {
++  struct gc_vblank *v = NULL;
++  pthread_mutex_lock(&gc_vblank_lock);
++  for (unsigned i = 0; i < gc_vblank_count; i++)
++    if (gc_vblanks[i].display == display) v = &gc_vblanks[i];
++  if (!v && gc_vblank_count < sizeof(gc_vblanks) / sizeof(gc_vblanks[0])) {
++    struct gc_vblank *slot = &gc_vblanks[gc_vblank_count];
++    slot->display = display;
++    pthread_mutex_init(&slot->mutex, NULL);
++    pthread_cond_init(&slot->cond, NULL);
++    bool ok = false;
++    if (@available(macOS 14.0, *))
++      ok = gc_vblank_create_ca(slot);
++    if (!ok && CVDisplayLinkCreateWithCGDisplay(display, &slot->cv_link) == kCVReturnSuccess) {
++      CVDisplayLinkSetOutputCallback(slot->cv_link, gc_vblank_cv_callback, slot);
++      ok = true;
++    }
++    if (ok) {
++      v = slot;
++      gc_vblank_count++;
++    }
++  }
++  pthread_mutex_unlock(&gc_vblank_lock);
++  return v;
++}
++
++static NTSTATUS
++_WMTWaitForVBlank(void *obj) {
++  struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
++  CGDirectDisplayID display = (CGDirectDisplayID)params->handle;
++  struct gc_vblank *v = gc_vblank_for_display(display ? display : CGMainDisplayID());
++  params->ret = 0;
++  if (!v)
++    return STATUS_SUCCESS;
++
++  struct timeval tv;
++  gettimeofday(&tv, NULL);
++  uint64_t timeout_ms = params->arg ? params->arg : 100;
++  uint64_t deadline_us = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec + timeout_ms * 1000;
++  struct timespec deadline = {.tv_sec = deadline_us / 1000000, .tv_nsec = (deadline_us % 1000000) * 1000};
++
++  pthread_mutex_lock(&v->mutex);
++  v->last_wait = mach_absolute_time();
++  if (v->ca_link) {
++    if (v->ca_link.paused) {
++      CADisplayLink *link = v->ca_link;
++      CFRunLoopPerformBlock(gc_vblank_runloop, kCFRunLoopCommonModes, ^{ link.paused = NO; });
++      CFRunLoopWakeUp(gc_vblank_runloop);
++    }
++  } else if (!CVDisplayLinkIsRunning(v->cv_link)) {
++    CVDisplayLinkStart(v->cv_link);
++  }
++  uint64_t start = v->count;
++  while (v->count == start)
++    if (pthread_cond_timedwait(&v->cond, &v->mutex, &deadline))
++      break;
++  params->ret = v->count != start;
++  pthread_mutex_unlock(&v->mutex);
++  return STATUS_SUCCESS;
++}
++#pragma clang diagnostic pop
++
+ static NTSTATUS
+ _WMTGetPrimaryDisplayId(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
+@@ -2959,6 +3161,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
+     &_MTLCommandBuffer_property,
+     &_MTLDevice_newTileRenderPipelineState,
++    &_WMTWaitForVBlank,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3095,5 +3298,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLCommandBuffer_blitCommandEncoderWithSampleBuffers,
+     &_MTLCommandBuffer_property,
+     &_MTLDevice_newTileRenderPipelineState,
++    &_WMTWaitForVBlank,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 92740e3..4e0b3b0 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1690,6 +1690,9 @@ WINEMETAL_API bool MetalLayer_setColorSpace(obj_handle_t layer, enum WMTColorSpa
+ 
+ WINEMETAL_API uint32_t WMTGetPrimaryDisplayId();
+ 
++/* GameChannel: waits for the next refresh of the display (CVDisplayLink); false on timeout. */
++WINEMETAL_API bool WMTWaitForVBlank(uint32_t display_id, uint32_t timeout_ms);
++
+ WINEMETAL_API uint32_t WMTGetSecondaryDisplayId();
+ 
+ struct WMTDisplayDescription {
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index af3166e..beb0ce0 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1179,3 +1179,13 @@ MTLDevice_newTileRenderPipelineState(
+     *err_out = params.ret_error;
+   return params.ret_pso;
+ }
++
++WINEMETAL_API bool
++WMTWaitForVBlank(uint32_t display_id, uint32_t timeout_ms) {
++  struct unixcall_generic_obj_uint64_uint64_ret params;
++  params.handle = display_id;
++  params.arg = timeout_ms;
++  params.ret = 0;
++  UNIX_CALL(132, &params);
++  return params.ret != 0;
++}

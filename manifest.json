@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 2,
+  "engine": "GC-Engine",
+  "components": [
+    {
+      "id": "llvm",
+      "repo": "https://github.com/llvm/llvm-project.git",
+      "ref": "llvmorg-15.0.7",
+      "patchDir": "patches/llvm",
+      "requires": [
+        "cmake",
+        "ninja"
+      ],
+      "notes": "x86_64 LLVM 15 (exact major) for DXMT's AIR converter, per dxmt docs/DEVELOPMENT.md. Build-time only; not installed into GameChannel.",
+      "steps": [
+        "cmake -B \"$GC_BUILD\" -S \"$GC_SRC/llvm\" -G Ninja -DCMAKE_INSTALL_PREFIX=\"$GC_PREFIX\" -DCMAKE_OSX_ARCHITECTURES=x86_64 -DLLVM_HOST_TRIPLE=x86_64-apple-darwin -DLLVM_ENABLE_ASSERTIONS=On -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release -DLLVM_TARGETS_TO_BUILD= -DLLVM_BUILD_TOOLS=Off -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off",
+        "cmake --build \"$GC_BUILD\" -j \"$GC_JOBS\"",
+        "cmake --install \"$GC_BUILD\""
+      ],
+      "install": null
+    },
+    {
+      "id": "freetype",
+      "repo": "https://gitlab.freedesktop.org/freetype/freetype.git",
+      "ref": "VER-2-13-3",
+      "patchDir": "patches/freetype",
+      "requires": [
+        "cmake",
+        "ninja"
+      ],
+      "notes": "x86_64 FreeType (mandatory for Wine fonts). Keeps CMake's @rpath install name: Wine's configure extracts the soname 'libfreetype.6.dylib' from it and dlopens that via DYLD_FALLBACK_LIBRARY_PATH=<wine>/lib (set by LauncherService). The dylib ships inside the Wine engine's lib/.",
+      "steps": [
+        "cmake -B \"$GC_BUILD\" -S \"$GC_SRC\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=\"$GC_PREFIX\" -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_ZLIB=ON",
+        "cmake --build \"$GC_BUILD\" -j \"$GC_JOBS\"",
+        "cmake --install \"$GC_BUILD\""
+      ],
+      "install": null
+    },
+    {
+      "id": "gmp",
+      "archive": {
+        "url": "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz",
+        "sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+      },
+      "patchDir": "patches/gmp",
+      "requires": [
+        "make"
+      ],
+      "notes": "x86_64 GMP for nettle's hogweed (public-key crypto). Generic x86_64 (--host) so no CPU-specific asm Rosetta may lack. Tarball GPG-verified (Niels Möller) when pinned.",
+      "steps": [
+        "mkdir -p \"$GC_BUILD\" && rm -rf \"$GC_BUILD\"/*",
+        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --host=x86_64-apple-darwin --disable-static --enable-shared --disable-cxx CC=\"clang -arch x86_64\" CFLAGS=\"-O2 -mmacosx-version-min=11.0\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make install"
+      ],
+      "install": null
+    },
+    {
+      "id": "nettle",
+      "archive": {
+        "url": "https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz",
+        "sha256": "fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5"
+      },
+      "patchDir": "patches/nettle",
+      "requires": [
+        "make"
+      ],
+      "notes": "x86_64 nettle + hogweed (gnutls crypto backend; gnutls 3.8.14 needs >= 3.10, nettle 4.x not yet supported). Tarball GPG-verified (Niels Möller) when pinned.",
+      "steps": [
+        "mkdir -p \"$GC_BUILD\" && rm -rf \"$GC_BUILD\"/*",
+        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --host=x86_64-apple-darwin --disable-static --enable-shared --disable-documentation --disable-openssl CC=\"clang -arch x86_64\" CFLAGS=\"-O2 -mmacosx-version-min=11.0\" CPPFLAGS=\"-I$GC_OUT/gmp/include\" LDFLAGS=\"-L$GC_OUT/gmp/lib\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make install"
+      ],
+      "install": null,
+      "dependsOn": [
+        "gmp"
+      ]
+    },
+    {
+      "id": "libtasn1",
+      "archive": {
+        "url": "https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz",
+        "sha256": "1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87"
+      },
+      "patchDir": "patches/libtasn1",
+      "requires": [
+        "make"
+      ],
+      "notes": "x86_64 libtasn1 (gnutls 3.8.14 no longer bundles it). Tarball GPG-verified (Simon Josefsson) when pinned.",
+      "steps": [
+        "mkdir -p \"$GC_BUILD\" && rm -rf \"$GC_BUILD\"/*",
+        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --host=x86_64-apple-darwin --disable-static --enable-shared --disable-doc CC=\"clang -arch x86_64\" CFLAGS=\"-O2 -mmacosx-version-min=11.0\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make install"
+      ],
+      "install": null
+    },
+    {
+      "id": "gnutls",
+      "archive": {
+        "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz",
+        "sha256": "7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a"
+      },
+      "patchDir": "patches/gnutls",
+      "requires": [
+        "make",
+        "pkg-config"
+      ],
+      "notes": "x86_64 GnuTLS for Wine's schannel/bcrypt (HTTPS inside Wine). Minimal: no p11-kit/idn/tpm/compression/tools; libunistring bundled. Wine dlopens libgnutls.30.dylib from <wine>/lib. Tarball GPG-verified (Alexander Sosedkin) when pinned.",
+      "steps": [
+        "mkdir -p \"$GC_BUILD\" && rm -rf \"$GC_BUILD\"/*",
+        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --host=x86_64-apple-darwin --disable-static --enable-shared --with-included-unistring --without-p11-kit --without-idn --without-tpm --without-tpm2 --without-zlib --without-brotli --without-zstd --disable-doc --disable-manpages --disable-tests --disable-tools --disable-cxx --disable-nls --disable-libdane CC=\"clang -arch x86_64\" CFLAGS=\"-O2 -mmacosx-version-min=11.0\" PKG_CONFIG_PATH=\"$GC_OUT/nettle/lib/pkgconfig:$GC_OUT/libtasn1/lib/pkgconfig\" GMP_CFLAGS=\"-I$GC_OUT/gmp/include\" GMP_LIBS=\"-L$GC_OUT/gmp/lib -lgmp\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make install"
+      ],
+      "install": null,
+      "dependsOn": [
+        "gmp",
+        "nettle",
+        "libtasn1"
+      ]
+    },
+    {
+      "id": "wine",
+      "repo": "https://gitlab.winehq.org/wine/wine.git",
+      "ref": "wine-11.0",
+      "patchDir": "patches/wine",
+      "requires": [
+        "bison",
+        "flex",
+        "x86_64-w64-mingw32-gcc",
+        "i686-w64-mingw32-gcc"
+      ],
+      "notes": "x86_64 under Rosetta 2, WoW64 (i386 + x86_64 PE). bison >= 3 comes from brew. Built without debug info (-O2 for host and PE). Bundles FreeType and GnuTLS (+nettle/hogweed/gmp/libtasn1) in lib/, relocated to @rpath/@loader_path by scripts/relocate_dylibs.sh. Keep WINEMSYNC-capable patches in patches/wine.",
+      "steps": [
+        "rm -rf \"$GC_BUILD\" \"$GC_PREFIX\" && mkdir -p \"$GC_BUILD\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --enable-archs=i386,x86_64 --without-x --disable-tests CC=\"clang -arch x86_64\" CXX=\"clang++ -arch x86_64\" CFLAGS=\"-O2\" CROSSCFLAGS=\"-O2\" GNUTLS_CFLAGS=\"-I$GC_OUT/gnutls/include\" GNUTLS_LIBS=\"-L$GC_OUT/gnutls/lib -lgnutls\" FREETYPE_CFLAGS=\"-I$GC_OUT/freetype/include/freetype2\" FREETYPE_LIBS=\"-L$GC_OUT/freetype/lib -Wl,-rpath,$GC_OUT/freetype/lib -lfreetype\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && arch -x86_64 make install",
+        "rm -rf \"$GC_PREFIX/lib\"/lib*.dylib && mkdir -p \"$GC_PREFIX/lib\" && for d in freetype gnutls nettle gmp libtasn1; do cp -a \"$GC_OUT\"/$d/lib/lib*.dylib \"$GC_PREFIX/lib/\"; done",
+        "bash \"$GC_BUILDER/scripts/relocate_dylibs.sh\" \"$GC_PREFIX/lib\" \"$GC_OUT\""
+      ],
+      "install": {
+        "dir": "Wine",
+        "name": "GC-Engine-wine-11.0"
+      },
+      "dependsOn": [
+        "freetype",
+        "gnutls"
+      ]
+    },
+    {
+      "id": "dxmt",
+      "repo": "https://github.com/3Shain/dxmt.git",
+      "ref": "v0.80",
+      "patchDir": "patches/dxmt",
+      "requires": [
+        "meson",
+        "ninja",
+        "x86_64-w64-mingw32-gcc",
+        "xcrun"
+      ],
+      "dependsOn": [
+        "llvm",
+        "wine"
+      ],
+      "notes": "Cross build per dxmt docs/DEVELOPMENT.md: 64-bit PE dlls + 64-bit Mach-O unixlib. Staged as x86_64-windows/ + x86_64-unix/ so EngineManager.backendInjectionPaths injects it via WINEDLLPATH; never copied into system32.",
+      "steps": [
+        "rm -rf \"$GC_BUILD\"",
+        "meson setup --cross-file build-win64.txt -Dnative_llvm_path=\"$GC_OUT/llvm\" -Dwine_build_path=\"$GC_WORK/wine/build\" \"$GC_BUILD\" --buildtype release",
+        "meson compile -C \"$GC_BUILD\"",
+        "mkdir -p \"$GC_PREFIX/x86_64-windows\" \"$GC_PREFIX/x86_64-unix\"",
+        "find \"$GC_BUILD\" -name '*.dll' -exec cp {} \"$GC_PREFIX/x86_64-windows/\" ';'",
+        "find \"$GC_BUILD\" -name '*.so' -exec cp {} \"$GC_PREFIX/x86_64-unix/\" ';'"
+      ],
+      "install": {
+        "dir": "Graphics",
+        "name": "dxmt-GC-Engine-v0.80"
+      }
+    }
+  ]
+}

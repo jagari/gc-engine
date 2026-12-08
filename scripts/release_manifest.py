@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Writes gc-engine.json for a release: what each archive installs and its checksum.
+
+GameChannel downloads this file first, then each archive, verifies sha256 and size, and extracts it to
+Engines/<installDir>/<name> (the same layout as `build_gc_engine.sh --install`).
+"""
+import argparse, datetime, hashlib, json, os
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KINDS = {"wine": "wine", "dxmt": "dxmt"}
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", required=True)
+    ap.add_argument("--commit", required=True)
+    ap.add_argument("--dist", required=True)
+    args = ap.parse_args()
+    manifest = json.load(open(os.path.join(HERE, "manifest.json")))
+    components = []
+    for c in manifest["components"]:
+        if c["id"] not in KINDS:
+            continue
+        name = f"gc-engine-{c['id']}-{args.tag}.tar.xz"
+        path = os.path.join(args.dist, name)
+        components.append({
+            "id": c["id"],
+            "kind": KINDS[c["id"]],
+            "version": c.get("ref", ""),
+            "installDir": c["install"]["dir"],
+            "name": c["install"]["name"],
+            "file": name,
+            "size": os.path.getsize(path),
+            "sha256": sha256(path),
+        })
+    json.dump({
+        "schema": 1,
+        "tag": args.tag,
+        "commit": args.commit,
+        "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "minimumMacOS": "14.0",
+        "components": components,
+    }, os.sys.stdout, indent=2)
+    print()
+
+if __name__ == "__main__":
+    main()

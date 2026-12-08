@@ -1,0 +1,80 @@
+name: Build GC-Engine
+
+# Long build (LLVM 15 + Wine + DXMT, several hours): on version tags or by hand.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      GC_ENGINE_WORK_DIR: ${{ github.workspace }}/.work
+      GC_ENGINE_OUT_DIR: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rosetta 2 + toolchain
+        run: |
+          /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+          brew install cmake ninja meson bison flex mingw-w64 pkgconf xz
+          sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
+          xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          ./build_gc_engine.sh --check
+
+      - name: LLVM cache key
+        id: keys
+        run: |
+          echo "llvm=$(python3 -c 'import json,hashlib;c=[x for x in json.load(open("manifest.json"))["components"] if x["id"]=="llvm"][0];print(hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16])')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LLVM (x86_64, build-time only)
+        id: cache-llvm
+        uses: actions/cache@v5
+        with:
+          path: out/llvm
+          key: gc-llvm-${{ steps.keys.outputs.llvm }}
+
+      - name: Build
+        run: |
+          set -- freetype gmp nettle libtasn1 gnutls wine dxmt
+          [ "${{ steps.cache-llvm.outputs.cache-hit }}" = true ] || set -- llvm "$@"
+          ./build_gc_engine.sh --apply "$@"
+
+      - name: Smoke test (Wine starts; msync synchronization works)
+        run: ./scripts/smoke_test.sh "$GC_ENGINE_OUT_DIR"
+
+      - name: Package
+        run: |
+          tag="${GITHUB_REF_NAME//\//-}"
+          mkdir -p dist
+          for c in wine dxmt; do
+            tar -C "$GC_ENGINE_OUT_DIR" -cf - "$c" | xz -T0 -6 > "dist/gc-engine-$c-$tag.tar.xz"
+          done
+          python3 scripts/release_manifest.py --tag "$tag" --commit "$GITHUB_SHA" --dist dist > dist/gc-engine.json
+          (cd dist && shasum -a 256 *.tar.xz > SHA256SUMS)
+          ls -lh dist; cat dist/gc-engine.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gc-engine-${{ github.run_number }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "GC-Engine $GITHUB_REF_NAME" --notes-file - <<NOTES
+          Wine 11.0 + DXMT v0.80 for macOS on Apple Silicon (x86_64 under Rosetta 2), built from
+          \`manifest.json\` and \`patches/\` at ${GITHUB_SHA}.
+
+          Corresponding source: the pinned upstream sources listed in \`manifest.json\` plus the patches in
+          this repository at this tag (Wine and the msync patchset are LGPL-2.1-or-later; DXMT is zlib).
+          Verify downloads with \`SHA256SUMS\`.
+          NOTES

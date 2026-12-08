@@ -1,0 +1,99 @@
+GameChannel: Chromium/CEF switches for the steamwebhelper browser process.
+
+1. --in-process-gpu: Steam's UI (CEF) renders from a separate GPU process into windows owned by
+   the browser process. winemac.drv cannot present into another process's window: DXMT fails
+   with "CreateSwapChain: cross-process swapchain not supported yet", and the GDI and OpenGL
+   paths lose their output the same way, so the Steam window stays black.
+   Opt out: GC_CEF_IN_PROCESS_GPU=0.
+2. --enable-gpu-rasterization --ignore-gpu-blocklist: Wine reports no GPU vendor, device or
+   driver version (ANGLE: "Apple M1 Pro (0x00000000) ... D3D11-65535.65535.65535.65535"), so
+   Chromium reports rasterization "unavailable_off" and rasterizes pages on the CPU, as x86 code
+   under Rosetta. Measured on the Steam store: ~30 fps while scrolling, renderer CPU avg 85% /
+   peak 210%; with GPU rasterization avg 53% / peak 143% and visibly smoother.
+   Opt out: GC_CEF_GPU_RASTER=0.
+3. GC_CEF_EXTRA_FLAGS: further switches, appended verbatim (diagnostics).
+
+Only the browser process gets them (not --type=... children). Steam verifies
+steamwebhelper.exe (size and CRC) and offers no way to pass Chromium switches, so this
+cannot be done from the bottle.
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 3656e40..6c66869 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -500,6 +500,59 @@ done:
+     return ret;
+ }
+ 
++/***********************************************************************
++ *           gc_cef_cmdline  (GameChannel)
++ *
++ * Switches for the browser process of Chromium/CEF helpers (Steam's steamwebhelper.exe):
++ *
++ * --in-process-gpu: Chromium renders from a separate GPU process into windows owned by the
++ *   browser process. winemac.drv cannot present into another process's window (DXMT reports
++ *   "cross-process swapchain not supported yet"), so the window stays black. Run the GPU thread
++ *   inside the browser process instead. Set GC_CEF_IN_PROCESS_GPU=0 to disable.
++ * --enable-gpu-rasterization --ignore-gpu-blocklist: Wine reports no GPU vendor/device/driver
++ *   version, so Chromium blocklists GPU rasterization and rasterizes pages on the CPU (x86 code
++ *   under Rosetta): scrolling the Steam store ran at ~30 fps with the renderer at up to 210% CPU.
++ *   Set GC_CEF_GPU_RASTER=0 to disable.
++ * GC_CEF_EXTRA_FLAGS: further switches, appended as given.
++ */
++static WCHAR *gc_cef_cmdline( const WCHAR *app_name, const WCHAR *cmdline )
++{
++    static const WCHAR *helpers[] = { L"steamwebhelper.exe" };
++    static const WCHAR in_process_gpu[] = L" --in-process-gpu";
++    static const WCHAR gpu_raster[] = L" --enable-gpu-rasterization --ignore-gpu-blocklist";
++    const WCHAR *base = wcsrchr( app_name, '\\' );
++    WCHAR env[8], extra[512];
++    BOOL want_in_process, want_raster;
++    DWORD extra_len;
++    WCHAR *ret;
++    unsigned int i;
++    size_t len;
++
++    base = base ? base + 1 : app_name;
++    for (i = 0; i < ARRAY_SIZE(helpers); i++) if (!wcsicmp( base, helpers[i] )) break;
++    if (i == ARRAY_SIZE(helpers)) return NULL;
++    if (wcsstr( cmdline, L"--type=" )) return NULL;  /* only the browser process */
++
++    want_in_process = !wcsstr( cmdline, L"--in-process-gpu" )
++        && !(GetEnvironmentVariableW( L"GC_CEF_IN_PROCESS_GPU", env, ARRAY_SIZE(env) ) && !wcscmp( env, L"0" ));
++    want_raster = !wcsstr( cmdline, L"--enable-gpu-rasterization" )
++        && !(GetEnvironmentVariableW( L"GC_CEF_GPU_RASTER", env, ARRAY_SIZE(env) ) && !wcscmp( env, L"0" ));
++    extra_len = GetEnvironmentVariableW( L"GC_CEF_EXTRA_FLAGS", extra + 1, ARRAY_SIZE(extra) - 1 );
++    if (extra_len && extra_len < ARRAY_SIZE(extra) - 1) extra[0] = ' ';
++    else extra_len = 0;
++    if (!want_in_process && !want_raster && !extra_len) return NULL;
++
++    len = lstrlenW( cmdline ) + ARRAY_SIZE(in_process_gpu) + ARRAY_SIZE(gpu_raster) + extra_len + 2;
++    if (!(ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return NULL;
++    lstrcpyW( ret, cmdline );
++    if (want_in_process) lstrcatW( ret, in_process_gpu );
++    if (want_raster) lstrcatW( ret, gpu_raster );
++    if (extra_len) { extra[extra_len + 1] = 0; lstrcatW( ret, extra ); }
++    TRACE( "GameChannel: %s\n", debugstr_w(ret) );
++    return ret;
++}
++
++
+ /**********************************************************************
+  *           CreateProcessInternalW   (kernelbase.@)
+  */
+@@ -541,6 +594,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         app_name = name;
+     }
+ 
++    {
++        WCHAR *cef = gc_cef_cmdline( app_name, tidy_cmdline );
++        if (cef)
++        {
++            if (tidy_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, tidy_cmdline );
++            tidy_cmdline = cef;
++        }
++    }
++
+     /* Warn if unsupported features are used */
+ 
+     if (flags & (IDLE_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS |

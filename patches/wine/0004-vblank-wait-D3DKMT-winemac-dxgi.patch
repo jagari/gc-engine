@@ -1,0 +1,572 @@
+GameChannel: real vertical-blank waits (D3DKMTWaitForVerticalBlankEvent, IDXGIOutput::WaitForVBlank).
+
+Both were stubs: D3DKMTWaitForVerticalBlankEvent was not exported and IDXGIOutput::WaitForVBlank
+returned E_NOTIMPL, so Chromium (Steam's UI) and frame limiters paced frames with free-running
+timers instead of the display.
+
+- win32u: NtGdiDdDDIWaitForVerticalBlankEvent (syscall, wow64 thunk, gdi32 export) calls a new
+  user-driver entry, pWaitForVBlank (WINE_GDI_DRIVER_VERSION 109).
+- winemac.drv: waits for the next refresh with CADisplayLink on macOS 14+, at the display's
+  maximum rate. CVDisplayLink (the fallback for older systems) runs at 60 Hz for x86_64 processes
+  under Rosetta even on 120 Hz ProMotion displays; CADisplayLink with a preferred rate does not.
+  The link runs on a private run-loop thread and pauses after a second without waiters.
+- dxgi: IDXGIOutput::WaitForVBlank uses D3DKMTWaitForVerticalBlankEvent (primary display).
+
+Measured on a 120 Hz MacBook Pro under Rosetta: D3DKMT 120.0 Hz, dxgi 119.0 Hz.
+---
+diff --git a/dlls/dxgi/output.c b/dlls/dxgi/output.c
+index e828ed0..65da795 100644
+--- a/dlls/dxgi/output.c
++++ b/dlls/dxgi/output.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxgi_private.h"
++#include "ddk/d3dkmthk.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dxgi);
+ 
+@@ -363,14 +364,15 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_FindClosestMatchingMode(IDXGIOutput
+ 
+ static HRESULT STDMETHODCALLTYPE dxgi_output_WaitForVBlank(IDXGIOutput6 *iface)
+ {
+-    static BOOL once = FALSE;
++    /* GameChannel: wait for the display refresh through D3DKMT (winemac.drv: CADisplayLink).
++     * The primary display's source is used. */
++    D3DKMT_WAITFORVERTICALBLANKEVENT desc = {0};
+ 
+-    if (!once++)
+-        FIXME("iface %p stub!\n", iface);
+-    else
+-        TRACE("iface %p stub!\n", iface);
++    TRACE("iface %p.\n", iface);
+ 
+-    return E_NOTIMPL;
++    if (D3DKMTWaitForVerticalBlankEvent(&desc))
++        return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxgi_output_TakeOwnership(IDXGIOutput6 *iface, IUnknown *device, BOOL exclusive)
+diff --git a/dlls/gdi32/gdi32.spec b/dlls/gdi32/gdi32.spec
+index 207549f..287da0c 100644
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -148,6 +148,7 @@
+ @ stdcall D3DKMTShareObjects(long ptr ptr long ptr) win32u.NtGdiDdDDIShareObjects
+ @ stdcall D3DKMTSignalSynchronizationObjectFromCpu(ptr) win32u.NtGdiDdDDISignalSynchronizationObjectFromCpu
+ @ stdcall D3DKMTWaitForSynchronizationObjectFromCpu(ptr) win32u.NtGdiDdDDIWaitForSynchronizationObjectFromCpu
++@ stdcall D3DKMTWaitForVerticalBlankEvent(ptr) win32u.NtGdiDdDDIWaitForVerticalBlankEvent
+ @ stdcall DPtoLP(long ptr long)
+ @ stdcall DeleteColorSpace(long)
+ @ stdcall DeleteDC(long)
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index baf99f6..a9232dc 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -2059,3 +2059,17 @@ NTSTATUS d3dkmt_destroy_sync( D3DKMT_HANDLE local )
+ 
+     return STATUS_SUCCESS;
+ }
++
++/******************************************************************************
++ *           NtGdiDdDDIWaitForVerticalBlankEvent    (win32u.@)
++ *
++ * GameChannel: waits for the next refresh of the display (macOS: CADisplayLink in winemac.drv).
++ */
++NTSTATUS WINAPI NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
++{
++    TRACE( "(%p)\n", desc );
++
++    if (!desc) return STATUS_INVALID_PARAMETER;
++    return user_driver->pWaitForVBlank( desc->VidPnSourceId, 100 );
++}
++
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 60aba70..e93a59d 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -750,6 +750,11 @@ static LONG nulldrv_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_
+     return DISP_CHANGE_SUCCESSFUL;
+ }
+ 
++static NTSTATUS nulldrv_WaitForVBlank( UINT source_id, DWORD timeout_ms )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
+ static UINT nulldrv_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
+ {
+     return STATUS_NOT_IMPLEMENTED;
+@@ -1184,6 +1189,11 @@ static UINT loaderdrv_UpdateDisplayDevices( const struct gdi_device_manager *man
+     return load_driver()->pUpdateDisplayDevices( manager, param );
+ }
+ 
++static NTSTATUS loaderdrv_WaitForVBlank( UINT source_id, DWORD timeout_ms )
++{
++    return load_driver()->pWaitForVBlank( source_id, timeout_ms );
++}
++
+ static BOOL loaderdrv_CreateDesktop( const WCHAR *name, UINT width, UINT height )
+ {
+     return load_driver()->pCreateDesktop( name, width, height );
+@@ -1277,6 +1287,7 @@ static const struct user_driver_funcs lazy_load_driver =
+     /* display modes */
+     loaderdrv_ChangeDisplaySettings,
+     loaderdrv_UpdateDisplayDevices,
++    loaderdrv_WaitForVBlank,
+     /* windowing functions */
+     loaderdrv_CreateDesktop,
+     loaderdrv_CreateWindow,
+@@ -1377,6 +1388,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
+     SET_USER_FUNC(UpdateClipboard);
+     SET_USER_FUNC(ChangeDisplaySettings);
+     SET_USER_FUNC(UpdateDisplayDevices);
++    SET_USER_FUNC(WaitForVBlank);
+     SET_USER_FUNC(CreateDesktop);
+     SET_USER_FUNC(CreateWindow);
+     SET_USER_FUNC(DesktopWindowProc);
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index c0482ba..f34d320 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -336,6 +336,11 @@ NTSTATUS SYSCALL_API NtGdiDdDDIOpenAdapterFromLuid( D3DKMT_OPENADAPTERFROMLUID *
+     SYSCALL_FUNC( NtGdiDdDDIOpenAdapterFromLuid );
+ }
+ 
++NTSTATUS SYSCALL_API NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc )
++{
++    SYSCALL_FUNC( NtGdiDdDDIWaitForVerticalBlankEvent );
++}
++
+ NTSTATUS SYSCALL_API NtGdiDdDDIOpenKeyedMutex( D3DKMT_OPENKEYEDMUTEX *desc )
+ {
+     SYSCALL_FUNC( NtGdiDdDDIOpenKeyedMutex );
+diff --git a/dlls/win32u/win32syscalls.h b/dlls/win32u/win32syscalls.h
+index 7826afd..ccee60f 100644
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -392,7 +392,7 @@
+     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
+     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 4 ) \
+     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
+-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
++    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 4 ) \
+     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
+     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
+     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
+@@ -1934,7 +1934,7 @@
+     SYSCALL_ENTRY( 0x1184, NtGdiDdDDIWaitForSynchronizationObject, 0 ) \
+     SYSCALL_ENTRY( 0x1185, NtGdiDdDDIWaitForSynchronizationObjectFromCpu, 8 ) \
+     SYSCALL_ENTRY( 0x1186, NtGdiDdDDIWaitForSynchronizationObjectFromGpu, 0 ) \
+-    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 0 ) \
++    SYSCALL_ENTRY( 0x1187, NtGdiDdDDIWaitForVerticalBlankEvent, 8 ) \
+     SYSCALL_ENTRY( 0x1188, NtGdiDdDDIWaitForVerticalBlankEvent2, 0 ) \
+     SYSCALL_ENTRY( 0x1189, NtGdiDdDestroyFullscreenSprite, 0 ) \
+     SYSCALL_ENTRY( 0x118a, NtGdiDdNotifyFullscreenSpriteUpdate, 0 ) \
+@@ -3400,7 +3400,6 @@
+     SYSCALL_STUB( NtGdiDdDDIWaitForIdle ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObject ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForSynchronizationObjectFromGpu ) \
+-    SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent ) \
+     SYSCALL_STUB( NtGdiDdDDIWaitForVerticalBlankEvent2 ) \
+     SYSCALL_STUB( NtGdiDdDestroyFullscreenSprite ) \
+     SYSCALL_STUB( NtGdiDdNotifyFullscreenSpriteUpdate ) \
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index e3e80a0..d1a06e7 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -390,7 +390,7 @@
+ @ stub -syscall NtGdiDdDDIWaitForSynchronizationObject
+ @ stdcall -syscall NtGdiDdDDIWaitForSynchronizationObjectFromCpu(ptr)
+ @ stub -syscall NtGdiDdDDIWaitForSynchronizationObjectFromGpu
+-@ stub -syscall NtGdiDdDDIWaitForVerticalBlankEvent
++@ stdcall -syscall NtGdiDdDDIWaitForVerticalBlankEvent(ptr)
+ @ stub -syscall NtGdiDdDDIWaitForVerticalBlankEvent2
+ @ stub -syscall NtGdiDdDestroyFullscreenSprite
+ @ stub -syscall NtGdiDdNotifyFullscreenSpriteUpdate
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index d22ada8..625f239 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -24,6 +24,7 @@
+ #import <IOKit/graphics/IOGraphicsLib.h>
+ #ifdef HAVE_MTLDEVICE_REGISTRYID
+ #import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
+ #endif
+ #include <dlfcn.h>
+ #include "macdrv_cocoa.h"
+@@ -1029,3 +1030,240 @@ void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count)
+     if (monitors)
+         free(monitors);
+ }
++
++
++/***********************************************************************
++ *              macdrv_wait_for_vblank
++ *
++ * GameChannel: block until the display's next refresh. macOS 14+: CADisplayLink at the
++ * display's maximum rate on a private run loop thread (CVDisplayLink is capped at 60 Hz for
++ * x86_64 processes under Rosetta, even on 120 Hz ProMotion displays). Older systems:
++ * CVDisplayLink. A link pauses after a second without waiters.
++ * Returns 1 when a refresh happened, 0 on timeout or failure.
++ */
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <sys/time.h>
++
++struct gc_vblank
++{
++    CGDirectDisplayID display;
++    CVDisplayLinkRef cv_link;
++    id ca_link;
++    pthread_mutex_t mutex;
++    pthread_cond_t cond;
++    unsigned long long count;
++    unsigned long long last_wait;
++};
++
++static struct gc_vblank gc_vblanks[8];
++static unsigned int gc_vblank_count;
++static pthread_mutex_t gc_vblank_lock = PTHREAD_MUTEX_INITIALIZER;
++static CFRunLoopRef gc_vblank_runloop;
++
++static unsigned long long gc_ticks_per_second(void)
++{
++    static unsigned long long ticks;
++    if (!ticks)
++    {
++        mach_timebase_info_data_t tb;
++        mach_timebase_info(&tb);
++        ticks = 1000000000ull * tb.denom / tb.numer;
++    }
++    return ticks;
++}
++
++static int gc_vblank_tick(struct gc_vblank *v)
++{
++    int idle;
++    pthread_mutex_lock(&v->mutex);
++    v->count++;
++    idle = mach_absolute_time() > v->last_wait + gc_ticks_per_second();
++    pthread_cond_broadcast(&v->cond);
++    pthread_mutex_unlock(&v->mutex);
++    return idle;
++}
++
++@interface GCVBlankTarget : NSObject
++{
++@public
++    struct gc_vblank *vblank;
++}
++- (void) tick:(id)link;
++@end
++
++@implementation GCVBlankTarget
++- (void) tick:(id)link
++{
++    if (gc_vblank_tick(vblank))
++        [link setPaused:YES];
++}
++@end
++
++static void *gc_vblank_thread(void *arg)
++{
++    @autoreleasepool
++    {
++        CFRunLoopRef *out = arg;
++        CFRunLoopSourceContext ctx = {0};
++        CFRunLoopSourceRef keepalive = CFRunLoopSourceCreate(NULL, 0, &ctx);
++        CFRunLoopAddSource(CFRunLoopGetCurrent(), keepalive, kCFRunLoopCommonModes);
++        pthread_mutex_lock(&gc_vblank_lock);
++        *out = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
++        pthread_mutex_unlock(&gc_vblank_lock);
++        CFRunLoopRun();
++    }
++    return NULL;
++}
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++static CVReturn gc_vblank_cv_callback(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *output,
++                                      CVOptionFlags flags_in, CVOptionFlags *flags_out, void *context)
++{
++    struct gc_vblank *v = context;
++    if (gc_vblank_tick(v))
++    {
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            pthread_mutex_lock(&v->mutex);
++            if (mach_absolute_time() > v->last_wait + gc_ticks_per_second())
++                CVDisplayLinkStop(v->cv_link);
++            pthread_mutex_unlock(&v->mutex);
++        });
++    }
++    return kCVReturnSuccess;
++}
++
++/* called with gc_vblank_lock held */
++static BOOL gc_vblank_create_ca(struct gc_vblank *v) API_AVAILABLE(macos(14.0))
++{
++    NSScreen *screen = nil;
++    GCVBlankTarget *target;
++    CADisplayLink *link;
++    float rate;
++
++    if (!gc_vblank_runloop)
++    {
++        pthread_t thread;
++        CFRunLoopRef loop = NULL;
++        int i;
++
++        pthread_mutex_unlock(&gc_vblank_lock);
++        if (pthread_create(&thread, NULL, gc_vblank_thread, &loop))
++        {
++            pthread_mutex_lock(&gc_vblank_lock);
++            return NO;
++        }
++        pthread_detach(thread);
++        for (i = 0; i < 1000; i++)
++        {
++            BOOL ready;
++            pthread_mutex_lock(&gc_vblank_lock);
++            ready = loop != NULL;
++            pthread_mutex_unlock(&gc_vblank_lock);
++            if (ready) break;
++            usleep(1000);
++        }
++        pthread_mutex_lock(&gc_vblank_lock);
++        if (!loop) return NO;
++        if (!gc_vblank_runloop) gc_vblank_runloop = loop;
++    }
++
++    for (NSScreen *s in [NSScreen screens])
++        if ([[[s deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue] == v->display)
++            screen = s;
++    if (!screen) screen = [NSScreen mainScreen];
++    if (!screen) return NO;
++
++    target = [[GCVBlankTarget alloc] init];
++    target->vblank = v;
++    link = [screen displayLinkWithTarget:target selector:@selector(tick:)];
++    [target release];
++    if (!link) return NO;
++    rate = screen.maximumFramesPerSecond > 0 ? (float)screen.maximumFramesPerSecond : 60.0f;
++    link.preferredFrameRateRange = CAFrameRateRangeMake(rate, rate, rate);
++    link.paused = YES;
++    v->ca_link = [link retain];
++    CFRunLoopPerformBlock(gc_vblank_runloop, kCFRunLoopCommonModes, ^{
++        [v->ca_link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
++    });
++    CFRunLoopWakeUp(gc_vblank_runloop);
++    return YES;
++}
++
++static struct gc_vblank *gc_vblank_for_display(CGDirectDisplayID display)
++{
++    struct gc_vblank *v = NULL;
++    unsigned int i;
++
++    pthread_mutex_lock(&gc_vblank_lock);
++    for (i = 0; i < gc_vblank_count; i++)
++        if (gc_vblanks[i].display == display) v = &gc_vblanks[i];
++    if (!v && gc_vblank_count < sizeof(gc_vblanks) / sizeof(gc_vblanks[0]))
++    {
++        struct gc_vblank *slot = &gc_vblanks[gc_vblank_count];
++        BOOL ok = NO;
++
++        slot->display = display;
++        pthread_mutex_init(&slot->mutex, NULL);
++        pthread_cond_init(&slot->cond, NULL);
++        if (@available(macOS 14.0, *))
++            ok = gc_vblank_create_ca(slot);
++        if (!ok && CVDisplayLinkCreateWithCGDisplay(display, &slot->cv_link) == kCVReturnSuccess)
++        {
++            CVDisplayLinkSetOutputCallback(slot->cv_link, gc_vblank_cv_callback, slot);
++            ok = YES;
++        }
++        if (ok)
++        {
++            v = slot;
++            gc_vblank_count++;
++        }
++    }
++    pthread_mutex_unlock(&gc_vblank_lock);
++    return v;
++}
++
++int macdrv_wait_for_vblank(unsigned int source_id, unsigned int timeout_ms)
++{
++    CGDirectDisplayID displays[16], display = CGMainDisplayID();
++    uint32_t count = 0;
++    struct gc_vblank *v;
++    struct timeval tv;
++    struct timespec deadline;
++    unsigned long long deadline_us, start;
++    int ret;
++
++    /* Source 0 is the primary display, like Wine's adapter order. */
++    if (source_id && CGGetActiveDisplayList(16, displays, &count) == kCGErrorSuccess && source_id < count)
++        display = displays[source_id];
++    if (!(v = gc_vblank_for_display(display))) return 0;
++
++    gettimeofday(&tv, NULL);
++    deadline_us = (unsigned long long)tv.tv_sec * 1000000 + tv.tv_usec + (timeout_ms ? timeout_ms : 100) * 1000ull;
++    deadline.tv_sec = deadline_us / 1000000;
++    deadline.tv_nsec = (deadline_us % 1000000) * 1000;
++
++    pthread_mutex_lock(&v->mutex);
++    v->last_wait = mach_absolute_time();
++    if (v->ca_link)
++    {
++        if ([v->ca_link isPaused])
++        {
++            id link = v->ca_link;
++            CFRunLoopPerformBlock(gc_vblank_runloop, kCFRunLoopCommonModes, ^{ [link setPaused:NO]; });
++            CFRunLoopWakeUp(gc_vblank_runloop);
++        }
++    }
++    else if (!CVDisplayLinkIsRunning(v->cv_link))
++        CVDisplayLinkStart(v->cv_link);
++    start = v->count;
++    while (v->count == start)
++        if (pthread_cond_timedwait(&v->cond, &v->mutex, &deadline))
++            break;
++    ret = v->count != start;
++    pthread_mutex_unlock(&v->mutex);
++    return ret;
++}
++#pragma clang diagnostic pop
++
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 506335a..035b63d 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -1116,3 +1116,14 @@ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager
+     macdrv_free_gpus(gpus);
+     return STATUS_SUCCESS;
+ }
++
++/***********************************************************************
++ *              WaitForVBlank  (MACDRV.@)
++ *
++ * GameChannel: D3DKMTWaitForVerticalBlankEvent / IDXGIOutput::WaitForVBlank.
++ */
++NTSTATUS macdrv_WaitForVBlank(UINT source_id, DWORD timeout_ms)
++{
++    return macdrv_wait_for_vblank(source_id, timeout_ms) ? STATUS_SUCCESS : STATUS_TIMEOUT;
++}
++
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index 2ef941a..bf577ff 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -252,6 +252,7 @@ static const struct user_driver_funcs macdrv_funcs =
+     .pDestroyCursorIcon = macdrv_DestroyCursorIcon,
+     .pDestroyWindow = macdrv_DestroyWindow,
+     .pUpdateDisplayDevices = macdrv_UpdateDisplayDevices,
++    .pWaitForVBlank = macdrv_WaitForVBlank,
+     .pGetCursorPos = macdrv_GetCursorPos,
+     .pGetKeyboardLayoutList = macdrv_GetKeyboardLayoutList,
+     .pGetKeyNameText = macdrv_GetKeyNameText,
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index ac2a785..62f3231 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -127,6 +127,7 @@ static inline RECT rect_from_cgrect(CGRect cgrect)
+ extern LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lpvoid);
+ extern LRESULT macdrv_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+ extern UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param);
++extern NTSTATUS macdrv_WaitForVBlank(UINT source_id, DWORD timeout_ms);
+ extern BOOL macdrv_GetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern BOOL macdrv_SetDeviceGammaRamp(PHYSDEV dev, LPVOID ramp);
+ extern BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 6a6b697..dbe4b2f 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -264,6 +264,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ extern int macdrv_get_adapters(uint64_t gpu_id, struct macdrv_adapter** adapters, int* count);
+ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
+ extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
++extern int macdrv_wait_for_vblank(unsigned int source_id, unsigned int timeout_ms);
+ extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
+ 
+ 
+diff --git a/dlls/wow64win/gdi.c b/dlls/wow64win/gdi.c
+index 5a38f18..0f61540 100644
+--- a/dlls/wow64win/gdi.c
++++ b/dlls/wow64win/gdi.c
+@@ -1002,6 +1002,13 @@ NTSTATUS WINAPI wow64_NtGdiDdDDIOpenAdapterFromLuid( UINT *args )
+     return NtGdiDdDDIOpenAdapterFromLuid( desc );
+ }
+ 
++NTSTATUS WINAPI wow64_NtGdiDdDDIWaitForVerticalBlankEvent( UINT *args )
++{
++    const D3DKMT_WAITFORVERTICALBLANKEVENT *desc = get_ptr( &args );
++
++    return NtGdiDdDDIWaitForVerticalBlankEvent( desc );
++}
++
+ NTSTATUS WINAPI wow64_NtGdiDdDDIOpenKeyedMutex( UINT *args )
+ {
+     D3DKMT_OPENKEYEDMUTEX *desc = get_ptr( &args );
+diff --git a/include/ddk/d3dkmthk.h b/include/ddk/d3dkmthk.h
+index a4da022..ca20d0b 100644
+--- a/include/ddk/d3dkmthk.h
++++ b/include/ddk/d3dkmthk.h
+@@ -135,6 +135,13 @@ typedef struct _D3DKMT_OPENADAPTERFROMLUID
+     D3DKMT_HANDLE hAdapter;
+ } D3DKMT_OPENADAPTERFROMLUID;
+ 
++typedef struct _D3DKMT_WAITFORVERTICALBLANKEVENT
++{
++    D3DKMT_HANDLE hAdapter;
++    D3DKMT_HANDLE hDevice;
++    D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId;
++} D3DKMT_WAITFORVERTICALBLANKEVENT;
++
+ typedef struct _D3DKMT_SETVIDPNSOURCEOWNER
+ {
+     D3DKMT_HANDLE hDevice;
+@@ -1249,6 +1256,7 @@ NTSTATUS WINAPI D3DKMTOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAM
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromGdiDisplayName(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *desc);
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc );
+ NTSTATUS WINAPI D3DKMTOpenAdapterFromLuid( D3DKMT_OPENADAPTERFROMLUID * desc );
++NTSTATUS WINAPI D3DKMTWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc );
+ NTSTATUS WINAPI D3DKMTOpenKeyedMutex( D3DKMT_OPENKEYEDMUTEX *params );
+ NTSTATUS WINAPI D3DKMTOpenKeyedMutex2( D3DKMT_OPENKEYEDMUTEX2 *params );
+ NTSTATUS WINAPI D3DKMTOpenKeyedMutexFromNtHandle( D3DKMT_OPENKEYEDMUTEXFROMNTHANDLE *params );
+diff --git a/include/ntgdi.h b/include/ntgdi.h
+index 8d89b31..5a8cbee 100644
+--- a/include/ntgdi.h
++++ b/include/ntgdi.h
+@@ -540,6 +540,7 @@ W32KAPI NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVICENAME *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromHdc( D3DKMT_OPENADAPTERFROMHDC *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromLuid( D3DKMT_OPENADAPTERFROMLUID *desc );
++W32KAPI NTSTATUS WINAPI NtGdiDdDDIWaitForVerticalBlankEvent( const D3DKMT_WAITFORVERTICALBLANKEVENT *desc );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenKeyedMutex( D3DKMT_OPENKEYEDMUTEX *params );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenKeyedMutex2( D3DKMT_OPENKEYEDMUTEX2 *params );
+ W32KAPI NTSTATUS WINAPI NtGdiDdDDIOpenKeyedMutexFromNtHandle( D3DKMT_OPENKEYEDMUTEXFROMNTHANDLE *params );
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index d7b5018..e731b48 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -218,7 +218,7 @@ struct gdi_dc_funcs
+ };
+ 
+ /* increment this when you change the DC function table */
+-#define WINE_GDI_DRIVER_VERSION 108
++#define WINE_GDI_DRIVER_VERSION 109
+ 
+ #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
+ #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
+@@ -400,6 +400,7 @@ struct user_driver_funcs
+     /* display modes */
+     LONG    (*pChangeDisplaySettings)(LPDEVMODEW,LPCWSTR,HWND,DWORD,LPVOID);
+     UINT    (*pUpdateDisplayDevices)(const struct gdi_device_manager *,void*);
++    NTSTATUS (*pWaitForVBlank)(UINT,DWORD);
+     /* windowing functions */
+     BOOL    (*pCreateDesktop)(const WCHAR *,UINT,UINT);
+     BOOL    (*pCreateWindow)(HWND);
