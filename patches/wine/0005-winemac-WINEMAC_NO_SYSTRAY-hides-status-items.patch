@@ -1,0 +1,41 @@
+GameChannel: WINEMAC_NO_SYSTRAY=1 keeps a process out of the macOS menu bar.
+
+The Windows Steam client only has to run in the background (login, downloads, the Steamworks API).
+On the Mac driver its tray icon becomes an NSStatusItem in the menu bar that opens nothing.
+GameChannel starts the client with WINEMAC_NO_SYSTRAY=1: NotifyIcon calls succeed without a
+status item. Other processes (games) are unaffected.
+
+--- a/dlls/winemac.drv/systray.c	2026-12-09 23:02:23
++++ b/dlls/winemac.drv/systray.c	2026-12-09 23:02:23
+@@ -27,6 +27,8 @@
+ 
+ #include "config.h"
+ 
++#include <stdlib.h>
++
+ #include "macdrv.h"
+ 
+ #include "windef.h"
+@@ -250,7 +252,22 @@
+ {
+     BOOL ret = FALSE;
+     struct tray_icon *icon;
++    static int no_systray = -1;
+ 
++    /* GameChannel: a process started with WINEMAC_NO_SYSTRAY=1 (the Steam client kept in the background)
++     * puts no status item in the macOS menu bar. The call still succeeds, so the program does not fall back
++     * to a tray window of its own. */
++    if (no_systray < 0)
++    {
++        const char *value = getenv("WINEMAC_NO_SYSTRAY");
++        no_systray = value && *value && *value != '0';
++    }
++    if (no_systray)
++    {
++        TRACE("WINEMAC_NO_SYSTRAY: ignoring msg %u for hwnd %p\n", msg, data ? data->hWnd : NULL);
++        return TRUE;
++    }
++
+     switch (msg)
+     {
+     case NIM_ADD:
