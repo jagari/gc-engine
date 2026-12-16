@@ -41,11 +41,11 @@ jobs:
 
       - name: Build
         run: |
-          set -- freetype gmp nettle libtasn1 gnutls wine dxmt
+          set -- freetype gmp nettle libtasn1 gnutls ffmpeg gstreamer wine dxmt
           [ "${{ steps.cache-llvm.outputs.cache-hit }}" = true ] || set -- llvm "$@"
           ./build_gc_engine.sh --apply "$@"
 
-      - name: Smoke test (Wine starts; msync synchronization works)
+      - name: Smoke test (Wine starts; msync synchronization works; Media Foundation decodes a video)
         run: ./scripts/smoke_test.sh "$GC_ENGINE_OUT_DIR"
 
       - name: Package
@@ -71,10 +71,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --title "GC-Engine $GITHUB_REF_NAME" --notes-file - <<NOTES
-          Wine 11.0 + DXMT v0.80 for macOS on Apple Silicon (x86_64 under Rosetta 2), built from
+          Wine 11.0 + DXMT v0.80, with FFmpeg 7.1.1 and GStreamer 1.26.11 for video, for macOS on Apple Silicon
+          (x86_64 under Rosetta 2), built from
           \`manifest.json\` and \`patches/\` at ${GITHUB_SHA}.
 
           Corresponding source: the pinned upstream sources listed in \`manifest.json\` plus the patches in
-          this repository at this tag (Wine and the msync patchset are LGPL-2.1-or-later; DXMT is zlib).
+          this repository at this tag (Wine, the msync patchset, FFmpeg, GStreamer and GLib are LGPL-2.1-or-later;
+          DXMT is zlib; see README.md for every bundled library).
           Verify downloads with \`SHA256SUMS\`.
           NOTES

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Smoke test for a staged GC-Engine (out/): Wine boots a prefix and NT sync objects work with msync.
+# Smoke test for a staged GC-Engine (out/): Wine boots a prefix, NT sync objects work with msync and
+# Media Foundation decodes an H.264/AAC MP4.
 set -euo pipefail
 OUT="${1:?usage: smoke_test.sh <out dir>}"
 WINE="$OUT/wine/bin/wine"
@@ -28,5 +29,14 @@ export WINEPREFIX="$TMP/prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=
 "$OUT/wine/bin/wineserver" -w
 WINEMSYNC=1 "$WINE" "$TMP/sync.exe" | tr -d '\r' | tee "$TMP/result.txt"
 grep -q "SYNC OK" "$TMP/result.txt"
+
+# Media Foundation video: FFmpeg demuxing (winedmo) and GStreamer decoding (winegstreamer, Apple decoders),
+# with the environment GameChannel sets (EngineManager.mediaEnvironment).
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+x86_64-w64-mingw32-gcc -municode -O1 -o "$TMP/media.exe" "$HERE/tests/media/media.c" -lmfplat -lmfreadwrite -lmfuuid -lole32 -luuid
+cp "$HERE/tests/media/test.mp4" "$TMP/prefix/drive_c/test.mp4"
+GST_PLUGIN_SYSTEM_PATH_1_0="$OUT/wine/lib/gstreamer-1.0" GST_PLUGIN_PATH_1_0="" GST_REGISTRY_1_0="$TMP/registry.bin" \
+    GST_REGISTRY_FORK=no WINEMSYNC=1 "$WINE" "$TMP/media.exe" 'C:\test.mp4' | tr -d '\r' | tee "$TMP/media.txt"
+grep -q "MEDIA OK" "$TMP/media.txt"
 test -f "$OUT/dxmt/x86_64-windows/d3d11.dll" && test -f "$OUT/dxmt/x86_64-unix/winemetal.so"
 echo "smoke test passed"

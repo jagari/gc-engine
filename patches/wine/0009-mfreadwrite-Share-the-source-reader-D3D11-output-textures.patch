@@ -1,0 +1,51 @@
+From af216b0871a81ed0610ebc17230a603019414fea Mon Sep 17 00:00:00 2001
+From: GameChannel <noreply@gamechannel.invalid>
+Date: Thu, 17 Dec 2026 00:08:52 +0900
+Subject: [PATCH] mfreadwrite: Share the source reader's D3D11 output textures.
+
+Unity's Windows Media Foundation video player opens the frames on its
+own device through IDXGIResource::GetSharedHandle(), which returns NULL
+for resources created without D3D11_RESOURCE_MISC_SHARED, so the intro
+videos stop after the first frames. Also honour
+MF_SOURCE_READER_D3D11_BIND_FLAGS for the output textures.
+---
+ dlls/mfreadwrite/reader.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+index d7653c2..77608c9 100644
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -1954,19 +1954,24 @@ static HRESULT source_reader_set_compatible_media_type(struct source_reader *rea
+ static HRESULT source_reader_create_sample_allocator_attributes(const struct source_reader *reader,
+         IMFAttributes **attributes)
+ {
+-    UINT32 shared = 0, shared_without_mutex = 0;
++    UINT32 shared = 0, shared_without_mutex = 0, bind_flags;
+     HRESULT hr;
+ 
+-    if (FAILED(hr = MFCreateAttributes(attributes, 1)))
++    if (FAILED(hr = MFCreateAttributes(attributes, 2)))
+         return hr;
+ 
+     IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED, &shared);
+     IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, &shared_without_mutex);
+ 
+-    if (shared_without_mutex)
+-        hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE);
+-    else if (shared)
++    /* Clients such as Unity open the returned textures on another device through
++     * IDXGIResource::GetSharedHandle(), which only works for shared resources. */
++    if (shared && !shared_without_mutex)
+         hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED, TRUE);
++    else
++        hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE);
++
++    if (SUCCEEDED(hr) && SUCCEEDED(IMFAttributes_GetUINT32(reader->attributes, &MF_SOURCE_READER_D3D11_BIND_FLAGS, &bind_flags)))
++        hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_BINDFLAGS, bind_flags);
+ 
+     return hr;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

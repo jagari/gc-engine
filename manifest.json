@@ -122,6 +122,47 @@
       ]
     },
     {
+      "id": "ffmpeg",
+      "archive": {
+        "url": "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz",
+        "sha256": "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
+      },
+      "patchDir": "patches/ffmpeg",
+      "requires": [
+        "make"
+      ],
+      "notes": "x86_64 FFmpeg for Wine's winedmo (Media Foundation demuxing: MP4, MKV, AVI, ASF, ...). Demuxers, parsers and bitstream filters only: no decoders or encoders (decoding goes through GStreamer and macOS VideoToolbox/AudioToolbox), no GPL or nonfree parts, so the build stays LGPL-2.1-or-later. Tarball contents match the n7.1.1 git tag.",
+      "steps": [
+        "mkdir -p \"$GC_BUILD\" && rm -rf \"$GC_BUILD\"/*",
+        "cd \"$GC_BUILD\" && \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --arch=x86_64 --cc=\"clang -arch x86_64\" --enable-cross-compile --target-os=darwin --enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect --disable-everything --disable-network --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --disable-x86asm --enable-demuxer=mov,avi,wav,asf,matroska,mp3,aac,ogg,mpegps,mpegts,flac --enable-parser=h264,hevc,aac,mpegaudio,mpeg4video,vp8,vp9 --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb --extra-cflags=-mmacosx-version-min=11.0 --extra-ldflags=-mmacosx-version-min=11.0 --install-name-dir=@rpath",
+        "cd \"$GC_BUILD\" && make -j\"$GC_JOBS\"",
+        "cd \"$GC_BUILD\" && make install"
+      ],
+      "install": null
+    },
+    {
+      "id": "gstreamer",
+      "repo": "https://gitlab.freedesktop.org/gstreamer/gstreamer.git",
+      "ref": "1.26.11",
+      "patchDir": "patches/gstreamer",
+      "requires": [
+        "meson",
+        "ninja",
+        "pkg-config",
+        "bison",
+        "flex"
+      ],
+      "notes": "x86_64 GStreamer (with GLib from its meson subprojects) for Wine's winegstreamer: Media Foundation / DirectShow decoding. Only the plugins winegstreamer needs: parsers, decodebin, conversion, isomp4 and Apple's decoders (applemedia vtdec for H.264/HEVC via VideoToolbox, osxaudio atdec for AAC/MP3 via AudioToolbox). No ugly/libav/GPL plugins. Bundled in <wine>/lib and <wine>/lib/gstreamer-1.0 by scripts/bundle_media.sh; GameChannel points GST_PLUGIN_SYSTEM_PATH_1_0 there.",
+      "steps": [
+        "rm -rf \"$GC_BUILD\" && mkdir -p \"$GC_BUILD.cfg/empty-pc\"",
+        "printf '%s\\n' \"[binaries]\" \"c = ['clang', '-arch', 'x86_64', '-mmacosx-version-min=11.0']\" \"cpp = ['clang++', '-arch', 'x86_64', '-mmacosx-version-min=11.0']\" \"objc = ['clang', '-arch', 'x86_64', '-mmacosx-version-min=11.0']\" \"objcpp = ['clang++', '-arch', 'x86_64', '-mmacosx-version-min=11.0']\" \"ar = 'ar'\" \"strip = 'strip'\" \"pkg-config = 'pkg-config'\" \"[properties]\" \"needs_exe_wrapper = false\" \"pkg_config_libdir = ['$GC_BUILD.cfg/empty-pc']\" \"[host_machine]\" \"system = 'darwin'\" \"subsystem = 'macos'\" \"kernel = 'xnu'\" \"cpu_family = 'x86_64'\" \"cpu = 'x86_64'\" \"endian = 'little'\" > \"$GC_BUILD.cfg/x86_64-darwin.ini\"",
+        "meson setup \"$GC_BUILD\" \"$GC_SRC\" --cross-file \"$GC_BUILD.cfg/x86_64-darwin.ini\" --prefix=\"$GC_PREFIX\" --buildtype=release --default-library=shared -Dauto_features=disabled -Dbase=enabled -Dgood=enabled -Dbad=enabled -Dugly=disabled -Dlibav=disabled -Ddevtools=disabled -Dges=disabled -Drtsp_server=disabled -Dgst-examples=disabled -Dpython=disabled -Dtls=disabled -Dlibnice=disabled -Dtools=disabled -Dtests=disabled -Dexamples=disabled -Dintrospection=disabled -Dnls=disabled -Dorc=disabled -Ddoc=disabled -Dgstreamer:check=disabled -Dgstreamer:ptp-helper=disabled -Dgstreamer:libunwind=disabled -Dgstreamer:libdw=disabled -Dgstreamer:bash-completion=disabled -Dgst-plugins-base:app=enabled -Dgst-plugins-base:audioconvert=enabled -Dgst-plugins-base:audioresample=enabled -Dgst-plugins-base:pbtypes=enabled -Dgst-plugins-base:playback=enabled -Dgst-plugins-base:typefind=enabled -Dgst-plugins-base:videoconvertscale=enabled -Dgst-plugins-base:rawparse=enabled -Dgst-plugins-base:gl=enabled -Dgst-plugins-base:gl_api=opengl -Dgst-plugins-base:gl_platform=cgl -Dgst-plugins-base:gl_winsys=cocoa -Dgst-plugins-good:audioparsers=enabled -Dgst-plugins-good:deinterlace=enabled -Dgst-plugins-good:isomp4=enabled -Dgst-plugins-good:videofilter=enabled -Dgst-plugins-good:osxaudio=enabled -Dgst-plugins-bad:videoparsers=enabled -Dgst-plugins-bad:applemedia=enabled -Dgst-plugins-bad:gl=enabled -Dglib:tests=false -Dglib:introspection=disabled -Dglib:nls=disabled",
+        "ninja -C \"$GC_BUILD\" -j \"$GC_JOBS\"",
+        "meson install -C \"$GC_BUILD\""
+      ],
+      "install": null
+    },
+    {
       "id": "wine",
       "repo": "https://gitlab.winehq.org/wine/wine.git",
       "ref": "wine-11.0",
@@ -132,14 +173,15 @@
         "x86_64-w64-mingw32-gcc",
         "i686-w64-mingw32-gcc"
       ],
-      "notes": "x86_64 under Rosetta 2, WoW64 (i386 + x86_64 PE). bison >= 3 comes from brew. Built without debug info (-O2 for host and PE). Bundles FreeType and GnuTLS (+nettle/hogweed/gmp/libtasn1) in lib/, relocated to @rpath/@loader_path by scripts/relocate_dylibs.sh. Keep WINEMSYNC-capable patches in patches/wine.",
+      "notes": "x86_64 under Rosetta 2, WoW64 (i386 + x86_64 PE). bison >= 3 comes from brew. Built without debug info (-O2 for host and PE). Bundles FreeType and GnuTLS (+nettle/hogweed/gmp/libtasn1) in lib/, relocated to @rpath/@loader_path by scripts/relocate_dylibs.sh. Keep WINEMSYNC-capable patches in patches/wine. Media Foundation video: winedmo (FFmpeg demuxers) and winegstreamer (GStreamer, with Apple VideoToolbox/AudioToolbox decoders) are built against out/ffmpeg and out/gstreamer; PKG_CONFIG_LIBDIR keeps configure from picking up anything else.",
       "steps": [
         "rm -rf \"$GC_BUILD\" \"$GC_PREFIX\" && mkdir -p \"$GC_BUILD\"",
-        "cd \"$GC_BUILD\" && arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --enable-archs=i386,x86_64 --without-x --disable-tests CC=\"clang -arch x86_64\" CXX=\"clang++ -arch x86_64\" CFLAGS=\"-O2\" CROSSCFLAGS=\"-O2\" GNUTLS_CFLAGS=\"-I$GC_OUT/gnutls/include\" GNUTLS_LIBS=\"-L$GC_OUT/gnutls/lib -lgnutls\" FREETYPE_CFLAGS=\"-I$GC_OUT/freetype/include/freetype2\" FREETYPE_LIBS=\"-L$GC_OUT/freetype/lib -Wl,-rpath,$GC_OUT/freetype/lib -lfreetype\"",
+        "cd \"$GC_BUILD\" && PKG_CONFIG_LIBDIR=\"$GC_OUT/ffmpeg/lib/pkgconfig:$GC_OUT/gstreamer/lib/pkgconfig\" arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --enable-archs=i386,x86_64 --without-x --disable-tests CC=\"clang -arch x86_64\" CXX=\"clang++ -arch x86_64\" CFLAGS=\"-O2\" CROSSCFLAGS=\"-O2\" GNUTLS_CFLAGS=\"-I$GC_OUT/gnutls/include\" GNUTLS_LIBS=\"-L$GC_OUT/gnutls/lib -lgnutls\" FREETYPE_CFLAGS=\"-I$GC_OUT/freetype/include/freetype2\" FREETYPE_LIBS=\"-L$GC_OUT/freetype/lib -Wl,-rpath,$GC_OUT/freetype/lib -lfreetype\"",
         "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
         "cd \"$GC_BUILD\" && arch -x86_64 make install",
         "rm -rf \"$GC_PREFIX/lib\"/lib*.dylib && mkdir -p \"$GC_PREFIX/lib\" && for d in freetype gnutls nettle gmp libtasn1; do cp -a \"$GC_OUT\"/$d/lib/lib*.dylib \"$GC_PREFIX/lib/\"; done",
-        "bash \"$GC_BUILDER/scripts/relocate_dylibs.sh\" \"$GC_PREFIX/lib\" \"$GC_OUT\""
+        "bash \"$GC_BUILDER/scripts/relocate_dylibs.sh\" \"$GC_PREFIX/lib\" \"$GC_OUT\"",
+        "bash \"$GC_BUILDER/scripts/bundle_media.sh\" \"$GC_PREFIX\" \"$GC_OUT\""
       ],
       "install": {
         "dir": "Wine",
@@ -147,7 +189,9 @@
       },
       "dependsOn": [
         "freetype",
-        "gnutls"
+        "gnutls",
+        "ffmpeg",
+        "gstreamer"
       ]
     },
     {
