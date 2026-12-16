@@ -11,6 +11,10 @@ It is the engine used by GameChannel; releases are downloaded and installed by t
 | `wine/0002` kernelbase: CEF switches for `steamwebhelper.exe` | Steam's UI: `--in-process-gpu` (cross-process presentation is unsupported → black window) and GPU rasterization (Wine reports no GPU ids → Chromium rasterizes on the CPU) |
 | `wine/0003` msync | Mach-semaphore NT synchronization (`WINEMSYNC=1`), ported from the CrossOver 26.0.0 sources (msync by Marc-Aurel Zent) |
 | `wine/0004` vertical-blank waits | `D3DKMTWaitForVerticalBlankEvent` and dxgi `WaitForVBlank` wait for the display (CADisplayLink; CVDisplayLink is capped at 60 Hz under Rosetta) |
+| `wine/0005` winemac: `WINEMAC_NO_SYSTRAY` | The background Steam client gets no menu-bar status item (tray icon calls still succeed) |
+| `wine/0006` wow64cpu: Rosetta 2 far-call workaround | Rosetta 2 can keep running the 64-bit thunks in 32-bit mode, which crashes or hangs 32-bit Mono/Unity games (Wine bug 58197). From CrossOver 26.3.0 |
+| `wine/0007` winemac: D3DMetal hooks | The full `macdrv_functions` table, `WineMetalLayer` and client surfaces that Apple's D3DMetal (Game Porting Toolkit) calls; replaces the reduced table of 0001 (DXMT uses the same table). Ported from CrossOver 26.0.0 (CodeWeavers) |
+| `wine/0008` ntdll: D3DMetal support | ms_abi entry points for `libd3dshared.dylib`, its non-native code regions (`CX_APPLEGPTK_LIBD3DSHARED_PATH`), the `__wine_unix_call` export, and CrossOver's macOS `%gs` layout (pthread TSD with mirrored TEB fields), which D3DMetal's DLLs rely on. Ported from CrossOver 26.0.0 |
 | `dxmt/0001`–`0002` | Build fixes for GCC 16 and the current Metal toolchain |
 | `dxmt/0003` | dxgi `WaitForVBlank` waits for the display refresh |
 
@@ -28,8 +32,13 @@ in lexical order.
 Tag `vX.Y.Z` → GitHub Actions builds everything on macOS and publishes `gc-engine-wine-<tag>.tar.xz`,
 `gc-engine-dxmt-<tag>.tar.xz`, `SHA256SUMS` and `gc-engine.json` (what each archive installs, size, sha256).
 
+## D3DMetal
+GC-Engine does not include D3DMetal. It is part of Apple's Game Porting Toolkit and comes under Apple's license; the
+patches above only let Wine 11 load it. GameChannel points Wine at an installed copy through
+`CX_APPLEGPTK_LIBD3DSHARED_PATH=<GPTK>/lib/external/libd3dshared.dylib`.
+
 ## Licenses
-Wine and the msync patchset are LGPL-2.1-or-later; DXMT is zlib-licensed; FreeType (FTL), GnuTLS (LGPL-2.1+),
+Wine, the msync patchset and the D3DMetal support ported from CrossOver (wine/0007, wine/0008; Copyright CodeWeavers, Inc.) are LGPL-2.1-or-later; DXMT is zlib-licensed; FreeType (FTL), GnuTLS (LGPL-2.1+),
 nettle (LGPL-3+/GPL-2+), GMP (LGPL-3+/GPL-2+) and libtasn1 (LGPL-2.1+) are bundled as dynamic libraries.
 The corresponding source of every binary in a release is the upstream source pinned in `manifest.json` plus the
 patches in this repository at the release tag. The build scripts and patches in this repository are provided under
