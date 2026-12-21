@@ -163,6 +163,24 @@
       "install": null
     },
     {
+      "id": "vulkan-loader",
+      "repo": "https://github.com/KhronosGroup/Vulkan-Loader.git",
+      "ref": "vulkan-sdk-1.4.335.0",
+      "patchDir": "patches/vulkan-loader",
+      "requires": [
+        "cmake",
+        "ninja",
+        "python3"
+      ],
+      "notes": "x86_64 Vulkan loader (libvulkan.1.dylib) for Wine's Vulkan bridge: Wine's configure finds it by soname and win32u dlopens 'libvulkan.1.dylib' through DYLD_FALLBACK_LIBRARY_PATH=<wine>/lib. Ships inside the Wine engine's lib/. The Vulkan driver (KosmicKrisp) is chosen per launch through VK_DRIVER_FILES.",
+      "steps": [
+        "cmake -S \"$GC_SRC\" -B \"$GC_BUILD\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DUPDATE_DEPS=ON -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=\"$GC_PREFIX\"",
+        "cmake --build \"$GC_BUILD\" -j \"$GC_JOBS\"",
+        "cmake --install \"$GC_BUILD\""
+      ],
+      "install": null
+    },
+    {
       "id": "wine",
       "repo": "https://gitlab.winehq.org/wine/wine.git",
       "ref": "wine-11.0",
@@ -176,10 +194,10 @@
       "notes": "x86_64 under Rosetta 2, WoW64 (i386 + x86_64 PE). bison >= 3 comes from brew. Built without debug info (-O2 for host and PE). Bundles FreeType and GnuTLS (+nettle/hogweed/gmp/libtasn1) in lib/, relocated to @rpath/@loader_path by scripts/relocate_dylibs.sh. Keep WINEMSYNC-capable patches in patches/wine. Media Foundation video: winedmo (FFmpeg demuxers) and winegstreamer (GStreamer, with Apple VideoToolbox/AudioToolbox decoders) are built against out/ffmpeg and out/gstreamer; PKG_CONFIG_LIBDIR keeps configure from picking up anything else.",
       "steps": [
         "rm -rf \"$GC_BUILD\" \"$GC_PREFIX\" && mkdir -p \"$GC_BUILD\"",
-        "cd \"$GC_BUILD\" && PKG_CONFIG_LIBDIR=\"$GC_OUT/ffmpeg/lib/pkgconfig:$GC_OUT/gstreamer/lib/pkgconfig\" arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --enable-archs=i386,x86_64 --without-x --disable-tests CC=\"clang -arch x86_64\" CXX=\"clang++ -arch x86_64\" CFLAGS=\"-O2\" CROSSCFLAGS=\"-O2\" GNUTLS_CFLAGS=\"-I$GC_OUT/gnutls/include\" GNUTLS_LIBS=\"-L$GC_OUT/gnutls/lib -lgnutls\" FREETYPE_CFLAGS=\"-I$GC_OUT/freetype/include/freetype2\" FREETYPE_LIBS=\"-L$GC_OUT/freetype/lib -Wl,-rpath,$GC_OUT/freetype/lib -lfreetype\"",
+        "cd \"$GC_BUILD\" && PKG_CONFIG_LIBDIR=\"$GC_OUT/ffmpeg/lib/pkgconfig:$GC_OUT/gstreamer/lib/pkgconfig\" arch -x86_64 \"$GC_SRC/configure\" --prefix=\"$GC_PREFIX\" --enable-archs=i386,x86_64 --without-x --disable-tests CC=\"clang -arch x86_64\" CXX=\"clang++ -arch x86_64\" CFLAGS=\"-O2\" LDFLAGS=\"-L$GC_OUT/vulkan-loader/lib\" CROSSCFLAGS=\"-O2\" GNUTLS_CFLAGS=\"-I$GC_OUT/gnutls/include\" GNUTLS_LIBS=\"-L$GC_OUT/gnutls/lib -lgnutls\" FREETYPE_CFLAGS=\"-I$GC_OUT/freetype/include/freetype2\" FREETYPE_LIBS=\"-L$GC_OUT/freetype/lib -Wl,-rpath,$GC_OUT/freetype/lib -lfreetype\"",
         "cd \"$GC_BUILD\" && arch -x86_64 make -j\"$GC_JOBS\"",
         "cd \"$GC_BUILD\" && arch -x86_64 make install",
-        "rm -rf \"$GC_PREFIX/lib\"/lib*.dylib && mkdir -p \"$GC_PREFIX/lib\" && for d in freetype gnutls nettle gmp libtasn1; do cp -a \"$GC_OUT\"/$d/lib/lib*.dylib \"$GC_PREFIX/lib/\"; done",
+        "rm -rf \"$GC_PREFIX/lib\"/lib*.dylib && mkdir -p \"$GC_PREFIX/lib\" && for d in freetype gnutls nettle gmp libtasn1 vulkan-loader; do cp -a \"$GC_OUT\"/$d/lib/lib*.dylib \"$GC_PREFIX/lib/\"; done",
         "bash \"$GC_BUILDER/scripts/relocate_dylibs.sh\" \"$GC_PREFIX/lib\" \"$GC_OUT\"",
         "bash \"$GC_BUILDER/scripts/bundle_media.sh\" \"$GC_PREFIX\" \"$GC_OUT\""
       ],
@@ -228,6 +246,68 @@
         "dir": "Graphics",
         "name": "dxmt-GC-Engine-v0.80"
       }
+    },
+    {
+      "id": "dxvk",
+      "archive": {
+        "url": "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz",
+        "sha256": "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
+      },
+      "patchDir": "patches/dxvk",
+      "requires": [],
+      "notes": "Upstream DXVK 3.2.1 release (zlib). Build-time only: the vkd3d package takes DXVK's dxgi/d3d11/d3d10core, because vkd3d-proton needs DXVK's DXGI (DXMT's and Wine's do not work with it) and Unity DX12 games create a D3D11On12 device.",
+      "steps": [
+        "mkdir -p \"$GC_PREFIX/x86_64-windows\" \"$GC_PREFIX/i386-windows\"",
+        "for f in dxgi d3d11 d3d10core; do cp \"$GC_SRC/x64/$f.dll\" \"$GC_PREFIX/x86_64-windows/\"; cp \"$GC_SRC/x32/$f.dll\" \"$GC_PREFIX/i386-windows/\"; done"
+      ]
+    },
+    {
+      "id": "kosmickrisp",
+      "repo": "https://github.com/procrastinine/maclauncher-kosmickrisp.git",
+      "ref": "67747c9981eefb8c6a042a6e52d1119e225882f9",
+      "patchDir": "patches/kosmickrisp",
+      "requires": [
+        "node",
+        "cmake",
+        "ninja",
+        "pkg-config",
+        "python3",
+        "glslangValidator"
+      ],
+      "notes": "x86_64 Vulkan driver on Metal 4 for vkd3d-proton under Rosetta (macOS 26+): MacLauncher's KosmicKrisp (MIT, on Mesa MIT) adds transform feedback, pixel interlock, conservative rasterization, sparse residency and single-texel buffer alignment that upstream KosmicKrisp lacks (vkd3d-proton cannot create a device without them). Build-time only; staged into the vkd3d package.",
+      "steps": [
+        "bash \"$GC_BUILDER/scripts/build_kosmickrisp.sh\""
+      ]
+    },
+    {
+      "id": "vkd3d",
+      "archive": {
+        "url": "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.2/vkd3d-proton-3.2.tar.zst",
+        "sha256": "48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b"
+      },
+      "patchDir": "patches/vkd3d",
+      "requires": [],
+      "dependsOn": [
+        "wine",
+        "dxvk",
+        "kosmickrisp"
+      ],
+      "notes": "Experimental DirectX 12 backend (macOS 26+): vkd3d-proton 3.2 (LGPL-2.1) d3d12/d3d12core + DXVK dxgi/d3d11/d3d10core, marked as Wine builtins (winebuild --builtin) so the APFS backend overlay can put them in lib/wine; the KosmicKrisp driver in lib/ with a relative ICD JSON (GameChannel sets VK_DRIVER_FILES and DYLD_FALLBACK_LIBRARY_PATH). Never copied into system32.",
+      "steps": [
+        "rm -rf \"$GC_PREFIX\" && mkdir -p \"$GC_PREFIX/x86_64-windows\" \"$GC_PREFIX/i386-windows\" \"$GC_PREFIX/lib\" \"$GC_PREFIX/share/vulkan/icd.d\" \"$GC_PREFIX/licenses\"",
+        "for f in d3d12 d3d12core; do cp \"$GC_SRC/x64/$f.dll\" \"$GC_PREFIX/x86_64-windows/\"; cp \"$GC_SRC/x86/$f.dll\" \"$GC_PREFIX/i386-windows/\"; done",
+        "cp \"$GC_OUT/dxvk/x86_64-windows/\"*.dll \"$GC_PREFIX/x86_64-windows/\" && cp \"$GC_OUT/dxvk/i386-windows/\"*.dll \"$GC_PREFIX/i386-windows/\"",
+        "for d in \"$GC_PREFIX\"/*-windows/*.dll; do \"$GC_OUT/wine/bin/winebuild\" --builtin \"$d\"; done",
+        "cp \"$GC_OUT/kosmickrisp/lib/libvulkan_kosmickrisp.dylib\" \"$GC_PREFIX/lib/\" && cp -R \"$GC_OUT/kosmickrisp/licenses/.\" \"$GC_PREFIX/licenses/\"",
+        "printf '{\\n  \"file_format_version\": \"1.0.1\",\\n  \"ICD\": {\\n    \"library_path\": \"../../../lib/libvulkan_kosmickrisp.dylib\",\\n    \"api_version\": \"1.4.335\"\\n  }\\n}\\n' > \"$GC_PREFIX/share/vulkan/icd.d/kosmickrisp_icd.x86_64.json\"",
+        "cp \"$GC_BUILDER/licenses/vkd3d-proton-LICENSE.txt\" \"$GC_BUILDER/licenses/dxvk-LICENSE.txt\" \"$GC_PREFIX/licenses/\"",
+        "printf 'vkd3d-proton 3.2 (LGPL-2.1): https://github.com/HansKristian-Work/vkd3d-proton/tree/v3.2\\nDXVK 3.2.1 (zlib): https://github.com/doitsujin/dxvk/tree/v3.2.1\\nKosmicKrisp (MacLauncher, MIT; Mesa, MIT): https://github.com/procrastinine/maclauncher-kosmickrisp/tree/67747c9981eefb8c6a042a6e52d1119e225882f9\\n' > \"$GC_PREFIX/licenses/SOURCES.txt\""
+      ],
+      "install": {
+        "dir": "Graphics",
+        "name": "vkd3d-GC-Engine-3.2"
+      },
+      "version": "3.2"
     }
   ]
 }

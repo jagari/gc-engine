@@ -22,7 +22,7 @@ jobs:
       - name: Rosetta 2 + toolchain
         run: |
           /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
-          brew install cmake ninja meson bison flex mingw-w64 pkgconf xz
+          brew install cmake ninja meson bison flex mingw-w64 pkgconf xz node llvm libclc spirv-llvm-translator spirv-tools glslang zstd
           sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           ./build_gc_engine.sh --check
@@ -41,7 +41,7 @@ jobs:
 
       - name: Build
         run: |
-          set -- freetype gmp nettle libtasn1 gnutls ffmpeg gstreamer wine dxmt
+          set -- freetype gmp nettle libtasn1 gnutls ffmpeg gstreamer vulkan-loader wine dxmt dxvk kosmickrisp vkd3d
           [ "${{ steps.cache-llvm.outputs.cache-hit }}" = true ] || set -- llvm "$@"
           ./build_gc_engine.sh --apply "$@"
 
@@ -52,10 +52,11 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME//\//-}"
           mkdir -p dist
-          for c in wine dxmt; do
+          for c in wine dxmt vkd3d; do
             tar -C "$GC_ENGINE_OUT_DIR" -cf - "$c" | xz -T0 -6 > "dist/gc-engine-$c-$tag.tar.xz"
           done
           python3 scripts/release_manifest.py --tag "$tag" --commit "$GITHUB_SHA" --dist dist > dist/gc-engine.json
+          python3 scripts/release_manifest.py --tag "$tag" --commit "$GITHUB_SHA" --dist dist --components vkd3d > dist/gc-engine-vkd3d.json
           (cd dist && shasum -a 256 *.tar.xz > SHA256SUMS)
           ls -lh dist; cat dist/gc-engine.json
 

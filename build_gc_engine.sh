@@ -137,7 +137,15 @@ while IFS=$'\x1e' read -r id repo ref patch_dir requires steps install_dir insta
         run tar -xf "$tarball" -C "$src" --strip-components 1
     elif [ ! -d "$src/.git" ]; then
         run mkdir -p "$(dirname "$src")"
-        run git clone --depth 1 --branch "$ref" "$repo" "$src"
+        if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            # A commit pin (repos without tags): fetch exactly that commit.
+            run git init -q "$src"
+            run git -C "$src" fetch --depth 1 "$repo" "$ref"
+            run git -C "$src" checkout -q --detach FETCH_HEAD
+            run git -C "$src" remote add origin "$repo"
+        else
+            run git clone --depth 1 --branch "$ref" "$repo" "$src"
+        fi
     else
         run git -C "$src" fetch --depth 1 --force origin "$ref"
         run git -C "$src" checkout --force FETCH_HEAD
