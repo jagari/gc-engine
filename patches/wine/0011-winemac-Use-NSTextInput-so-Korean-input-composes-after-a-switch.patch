@@ -1,0 +1,107 @@
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Subject: [PATCH] winemac: Use NSTextInput instead of NSTextInputClient.
+
+Backport of upstream Wine commit 6725f8d94fcd5093a328bb3e8ee24e9ddccad0d0 (wine-11.21), adapted to the
+11.0 tree. With NSTextInputClient the macOS Korean input method commits the first key after an input
+source switch (한/영) on its own instead of composing it: typing 안녕 right after switching gives
+"ㅇ안녕"-like broken text (ㅇ committed, then ㅏ alone). Measured 2026-12-22 in R.E.P.O. chat with
++imm traces (im_set_text "ㅇ" complete 1); with this change the first jamo is marked text and composes.
+
+---
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 0f3dec7..99a6aac 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -357,7 +357,7 @@ - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
+ @end
+ 
+ 
+-@interface WineContentView : WineBaseView <NSTextInputClient, NSViewLayerContentScaleDelegate>
++@interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleDelegate>
+ {
+     CGRect surfaceRect;
+     CGImageRef colorImage;
+@@ -830,7 +830,7 @@ - (void) setLayer:(CALayer*)newLayer
+     }
+ 
+     /*
+-     * ---------- NSTextInputClient methods ----------
++     * ---------- NSTextInput methods ----------
+      */
+     - (NSTextInputContext*) inputContext
+     {
+@@ -839,7 +839,7 @@ - (NSTextInputContext*) inputContext
+         return [super inputContext];
+     }
+ 
+-    - (void) insertText:(id)string replacementRange:(NSRange)replacementRange
++    - (void) insertText:(id)string
+     {
+         if ([string isKindOfClass:[NSAttributedString class]])
+             string = [string string];
+@@ -853,7 +853,7 @@ - (void) doCommandBySelector:(SEL)aSelector
+         [(WineWindow*)[self window] setCommandDone:TRUE];
+     }
+ 
+-    - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange
++    - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange
+     {
+         if ([string isKindOfClass:[NSAttributedString class]])
+             string = [string string];
+@@ -863,12 +863,8 @@ - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange replaceme
+             macdrv_event* event;
+             WineWindow* window = (WineWindow*)[self window];
+ 
+-            if (replacementRange.location == NSNotFound)
+-                replacementRange = NSMakeRange(0, [markedText length]);
+-
+-            [markedText replaceCharactersInRange:replacementRange withString:string];
++            [markedText replaceCharactersInRange:NSMakeRange(0, [markedText length]) withString:string];
+             markedTextSelection = selectedRange;
+-            markedTextSelection.location += replacementRange.location;
+ 
+             event = macdrv_create_event(IM_SET_TEXT, window);
+             event->im_set_text.himc = [window himc];
+@@ -908,14 +904,17 @@ - (BOOL) hasMarkedText
+         return [markedText length] > 0;
+     }
+ 
+-    - (NSAttributedString*) attributedSubstringForProposedRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange
++    - (NSInteger) conversationIdentifier
++    {
++        return (NSInteger)self;
++    }
++
++    - (NSAttributedString*) attributedSubstringFromRange:(NSRange)aRange
+     {
+         if (aRange.location >= [markedText length])
+             return nil;
+ 
+         aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
+-        if (actualRange)
+-            *actualRange = aRange;
+         return [markedText attributedSubstringFromRange:aRange];
+     }
+ 
+@@ -924,20 +923,16 @@ - (NSArray*) validAttributesForMarkedText
+         return [NSArray array];
+     }
+ 
+-    - (NSRect) firstRectForCharacterRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange
++    - (NSRect) firstRectForCharacterRange:(NSRange)aRange
+     {
+         NSRect ret;
+ 
+-        aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
+-
+         pthread_mutex_lock(&ime_composition_rect_mutex);
+         ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
+         pthread_mutex_unlock(&ime_composition_rect_mutex);
+ 
+         [[WineApplicationController sharedController] flipRect:&ret];
+ 
+-        if (actualRange)
+-            *actualRange = aRange;
+         return ret;
+     }
+ 
