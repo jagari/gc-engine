@@ -1,10 +1,20 @@
 name: Build GC-Engine
 
-# Long build (LLVM 15 + Wine + DXMT, several hours): on version tags or by hand.
+# On version tags (release), on main when a build input changes (refreshes the caches), or by hand.
+# Caches: LLVM, the libraries Wine links against ("deps"), the DirectX 12 pieces ("vk") and Wine's ccache.
+# They are saved only from main: a tag run can read main's caches, but nothing reads a tag's.
+# scripts/ci_cache.py derives the keys from manifest.json, the patches and the build scripts.
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths:
+      - manifest.json
+      - build_gc_engine.sh
+      - "patches/**"
+      - "scripts/**"
+      - ".github/workflows/**"
 
 permissions:
   contents: write
@@ -16,21 +26,30 @@ jobs:
     env:
       GC_ENGINE_WORK_DIR: ${{ github.workspace }}/.work
       GC_ENGINE_OUT_DIR: ${{ github.workspace }}/out
+      GC_CCACHE: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      # Homebrew's compilers get a new mtime on every runner: compare them by content.
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 4G
+      SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v5
 
       - name: Rosetta 2 + toolchain
         run: |
           /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
-          brew install cmake ninja meson bison flex mingw-w64 pkgconf xz node llvm libclc spirv-llvm-translator spirv-tools glslang zstd
+          brew install cmake ninja meson bison flex mingw-w64 pkgconf xz ccache node llvm libclc spirv-llvm-translator spirv-tools glslang zstd
           sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           ./build_gc_engine.sh --check
 
-      - name: LLVM cache key
+      - name: Cache keys
         id: keys
         run: |
           echo "llvm=$(python3 -c 'import json,hashlib;c=[x for x in json.load(open("manifest.json"))["components"] if x["id"]=="llvm"][0];print(hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16])')" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/ci_cache.py outputs >> "$GITHUB_OUTPUT"
+          python3 -I scripts/ci_cache.py keys
 
       - name: Cache LLVM (x86_64, build-time only)
         id: cache-llvm
@@ -39,14 +58,63 @@ jobs:
           path: out/llvm
           key: gc-llvm-${{ steps.keys.outputs.llvm }}
 
+      - name: Restore Wine's libraries (deps)
+        id: cache-deps
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.keys.outputs.deps_paths }}
+          key: gc-deps-${{ steps.keys.outputs.deps_key }}
+
+      - name: Restore DirectX 12 pieces (vk)
+        id: cache-vk
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.keys.outputs.vk_paths }}
+          key: gc-vk-${{ steps.keys.outputs.vk_key }}
+
+      - name: Restore Wine's compiler cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: gc-ccache-wine-${{ github.run_id }}
+          restore-keys: gc-ccache-wine-
+
       - name: Build
         run: |
-          set -- freetype gmp nettle libtasn1 gnutls ffmpeg gstreamer vulkan-loader wine dxmt dxvk kosmickrisp vkd3d
+          groups=()
+          [ "${{ steps.cache-deps.outputs.cache-hit }}" = true ] && groups+=(deps)
+          [ "${{ steps.cache-vk.outputs.cache-hit }}" = true ] && groups+=(vk)
+          read -r -a build < <(python3 -I scripts/ci_cache.py plan "${groups[@]}")
+          set -- "${build[@]}"
           [ "${{ steps.cache-llvm.outputs.cache-hit }}" = true ] || set -- llvm "$@"
+          echo "restored: ${groups[*]:-nothing}; building: $*"
+          ccache -z >/dev/null
           ./build_gc_engine.sh --apply "$@"
+          ccache -s
 
       - name: Smoke test (Wine starts; msync synchronization works; Media Foundation decodes a video)
         run: ./scripts/smoke_test.sh "$GC_ENGINE_OUT_DIR"
+
+      - name: Save Wine's libraries (deps)
+        if: env.SAVE_CACHES == 'true' && steps.cache-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.keys.outputs.deps_paths }}
+          key: gc-deps-${{ steps.keys.outputs.deps_key }}
+
+      - name: Save DirectX 12 pieces (vk)
+        if: env.SAVE_CACHES == 'true' && steps.cache-vk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.keys.outputs.vk_paths }}
+          key: gc-vk-${{ steps.keys.outputs.vk_key }}
+
+      - name: Save Wine's compiler cache
+        if: env.SAVE_CACHES == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: gc-ccache-wine-${{ github.run_id }}
 
       - name: Package
         run: |

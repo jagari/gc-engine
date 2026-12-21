@@ -16,6 +16,8 @@ It is the engine used by GameChannel; releases are downloaded and installed by t
 | `wine/0007` winemac: D3DMetal hooks | The full `macdrv_functions` table, `WineMetalLayer` and client surfaces that Apple's D3DMetal (Game Porting Toolkit) calls; replaces the reduced table of 0001 (DXMT uses the same table). Ported from CrossOver 26.0.0 (CodeWeavers) |
 | `wine/0008` ntdll: D3DMetal support | ms_abi entry points for `libd3dshared.dylib`, its non-native code regions (`CX_APPLEGPTK_LIBD3DSHARED_PATH`), the `__wine_unix_call` export, and CrossOver's macOS `%gs` layout (pthread TSD with mirrored TEB fields), which D3DMetal's DLLs rely on. Ported from CrossOver 26.0.0 |
 | `wine/0009` mfreadwrite: shared output textures | The source reader's D3D11 frames are created shareable (`D3D11_RESOURCE_MISC_SHARED`) and honour `MF_SOURCE_READER_D3D11_BIND_FLAGS`, so Unity's VideoPlayer can open them on its own device (`IDXGIResource::GetSharedHandle`); without it intro videos stop after the first frames |
+| `wine/0010` win32u: `EnableMouseInPointer` | Unity 6 games (R.E.P.O.) read mouse buttons only from `WM_POINTER` messages; without it clicks never arrive. Backport of upstream 71b686ce9f (wine-11.3) |
+| `wine/0011` winemac: `NSTextInput` | With `NSTextInputClient` the macOS Korean input method commits the first key after a 한/영 switch instead of composing it. Backport of upstream 6725f8d94f (wine-11.21) |
 | `dxmt/0001`–`0002` | Build fixes for GCC 16 and the current Metal toolchain |
 | `dxmt/0003` | dxgi `WaitForVBlank` waits for the display refresh |
 
@@ -27,11 +29,14 @@ brew install cmake ninja meson bison flex mingw-w64 pkgconf xz   # plus Xcode 16
 ./scripts/smoke_test.sh out           # Wine boots; msync synchronization works; an H.264/AAC MP4 decodes
 ```
 `manifest.json` pins every source (git tags, or tarballs with SHA-256). Patches in `patches/<component>/` are applied
-in lexical order.
+in lexical order. With `GC_CCACHE=ccache` set, Wine compiles through ccache.
 
 ## Releases
 Tag `vX.Y.Z` → GitHub Actions builds everything on macOS and publishes `gc-engine-wine-<tag>.tar.xz`,
 `gc-engine-dxmt-<tag>.tar.xz`, `SHA256SUMS` and `gc-engine.json` (what each archive installs, size, sha256).
+Pushes to main that change a build input run the same build without releasing, to refresh the caches a tag build
+reads: components whose inputs did not change are restored instead of rebuilt (`scripts/ci_cache.py`), and Wine
+recompiles only changed files (ccache). Push main before the tag, and let that run finish, for the fastest release.
 
 ## Video (Media Foundation)
 Wine 11 plays video with two host libraries, both built here for x86_64 and bundled in the Wine archive:
