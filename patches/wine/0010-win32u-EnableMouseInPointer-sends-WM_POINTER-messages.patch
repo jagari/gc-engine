@@ -1,0 +1,137 @@
+From: Rémi Bernon <rbernon@codeweavers.com>
+Subject: [PATCH] win32u: Implement NtUserEnableMouseInPointer semi-stub.
+
+Backport of upstream Wine commit 71b686ce9fdce65416080c834a9103a743dc095c (wine-11.3),
+without its tests. Unity 6 games (R.E.P.O., ...) call EnableMouseInPointer(TRUE) and then read
+mouse buttons only from WM_POINTER messages: on the 11.0 stub clicks never arrive (movement and
+keys still work). Player.log: "EnableMouseInPointer failed ... Call not implemented".
+
+---
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index c86a357ab1..5736d56cec 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -405,6 +405,7 @@ static const KBDTABLES kbdus_tables =
+ };
+ 
+ static LONG clipping_cursor; /* clipping thread counter */
++static LONG enable_mouse_in_pointer = -1;
+ 
+ BOOL grab_pointer = TRUE;
+ BOOL grab_fullscreen = FALSE;
+@@ -2608,15 +2609,22 @@ void toggle_caret( HWND hwnd )
+     if (ret && !hidden) display_caret( hwnd, &r );
+ }
+ 
+-
+ /**********************************************************************
+  *       NtUserEnableMouseInPointer    (win32u.@)
+  */
+ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
+ {
+-    FIXME( "enable %u stub!\n", enable );
+-    RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    LONG prev;
++
++    TRACE( "enable %u\n", enable );
++
++    if ((prev = InterlockedCompareExchange( &enable_mouse_in_pointer, !!enable, -1 )) != -1 && prev != enable)
++    {
++        RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
++        return FALSE;
++    }
++
++    return TRUE;
+ }
+ 
+ /**********************************************************************
+@@ -2634,9 +2642,14 @@ BOOL WINAPI NtUserEnableMouseInPointerForThread( void )
+  */
+ BOOL WINAPI NtUserIsMouseInPointerEnabled(void)
+ {
+-    FIXME( "stub!\n" );
+-    RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    BOOL ret = ReadNoFence( &enable_mouse_in_pointer ) == 1;
++    TRACE( "-> %d.\n", ret );
++    return ret;
++}
++
++BOOL is_mouse_in_pointer_enabled( HWND hwnd )
++{
++    return ReadNoFence( &enable_mouse_in_pointer ) == 1;
+ }
+ 
+ static BOOL is_captured_by_system(void)
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 58eeb046a9..b5d0a542ad 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2605,6 +2605,51 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
+     set_thread_dpi_awareness_context( get_window_dpi_awareness_context( msg->hwnd ));
+ 
++    if ((extra_info & 0xffffff00) != 0xff515700 && is_mouse_in_pointer_enabled( msg->hwnd ))
++    {
++        WORD flags = POINTER_MESSAGE_FLAG_INRANGE;
++        DWORD message = 0;
++
++        switch (msg->message)
++        {
++        case WM_MOUSEMOVE:
++            message = WM_POINTERUPDATE;
++            flags |= POINTER_MESSAGE_FLAG_PRIMARY;
++            break;
++        case WM_LBUTTONDOWN:
++        case WM_RBUTTONDOWN:
++        case WM_MBUTTONDOWN:
++        case WM_XBUTTONDOWN:
++            message = WM_POINTERDOWN;
++            flags |= POINTER_MESSAGE_FLAG_PRIMARY|POINTER_MESSAGE_FLAG_INCONTACT;
++            if (msg->message == WM_LBUTTONDOWN) flags |= POINTER_MESSAGE_FLAG_FIRSTBUTTON;
++            if (msg->message == WM_RBUTTONDOWN) flags |= POINTER_MESSAGE_FLAG_SECONDBUTTON;
++            if (msg->message == WM_MBUTTONDOWN) flags |= POINTER_MESSAGE_FLAG_THIRDBUTTON;
++            if (msg->message == WM_XBUTTONDOWN && LOWORD( msg->wParam ) == MK_LBUTTON) flags |= POINTER_MESSAGE_FLAG_FIRSTBUTTON;
++            if (msg->message == WM_XBUTTONDOWN && LOWORD( msg->wParam ) == MK_RBUTTON) flags |= POINTER_MESSAGE_FLAG_SECONDBUTTON;
++            if (msg->message == WM_XBUTTONDOWN && LOWORD( msg->wParam ) == MK_MBUTTON) flags |= POINTER_MESSAGE_FLAG_THIRDBUTTON;
++            if (msg->message == WM_XBUTTONDOWN && LOWORD( msg->wParam ) == MK_XBUTTON1) flags |= POINTER_MESSAGE_FLAG_FOURTHBUTTON;
++            if (msg->message == WM_XBUTTONDOWN && LOWORD( msg->wParam ) == MK_XBUTTON2) flags |= POINTER_MESSAGE_FLAG_FIFTHBUTTON;
++            break;
++        case WM_LBUTTONUP:
++        case WM_RBUTTONUP:
++        case WM_MBUTTONUP:
++        case WM_XBUTTONUP:
++            message = WM_POINTERUP;
++            break;
++        case WM_MOUSEWHEEL:
++            message = WM_POINTERWHEEL;
++            flags = HIWORD( msg->wParam );
++            break;
++        case WM_MOUSEHWHEEL:
++            message = WM_POINTERHWHEEL;
++            flags = HIWORD( msg->wParam );
++            break;
++        }
++
++        if (message) send_message( msg->hwnd, message, MAKELONG( 1, flags ), MAKELONG( msg->pt.x, msg->pt.y ) );
++    }
++
+     /* FIXME: is this really the right place for this hook? */
+     event.message = msg->message;
+     event.time    = msg->time;
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 0e963dbf05..cab58dfd49 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -93,6 +93,7 @@ extern void unregister_imm_window( HWND hwnd );
+ /* input.c */
+ extern BOOL grab_pointer;
+ extern BOOL grab_fullscreen;
++extern BOOL is_mouse_in_pointer_enabled( HWND hwnd );
+ extern HWND get_active_window(void);
+ extern HWND get_capture(void);
+ extern HWND get_focus(void);
+-- 
+2.54.0 (Apple Git-157)
+
