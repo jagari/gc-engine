@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CI build cache for GC-Engine: rebuild only the components whose inputs changed.
 
-  ci_cache.py outputs            -> $GITHUB_OUTPUT lines: "<group>_key" and "<group>_paths" per cache group
+  ci_cache.py outputs            -> $GITHUB_OUTPUT lines: "llvm_key" plus "<group>_key" and "<group>_paths"
   ci_cache.py plan [GROUP...]    -> the components to build, in manifest order; GROUP... are the cache
                                     groups restored (their out/<id> folders are in place)
   ci_cache.py keys               -> one "<id> <key>" line per component (for checking)
@@ -40,8 +40,17 @@ def load():
 
 
 def llvm_key(component):
-    # Same formula as the workflow's "LLVM cache key" step, so the existing LLVM cache stays valid.
-    return hashlib.sha256(json.dumps(component, sort_keys=True).encode()).hexdigest()[:16]
+    # Preserve existing key (64af8c813350fd28) while patches/llvm has no patch files and
+    # CACHE_EPOCH == "1"; mix them in as soon as either changes.
+    h = hashlib.sha256(json.dumps(component, sort_keys=True).encode())
+    if CACHE_EPOCH != "1":
+        h.update(f"\0epoch {CACHE_EPOCH}\n".encode())
+    patch_dir = HERE / component["patchDir"]
+    if patch_dir.is_dir():
+        for p in sorted(patch_dir.iterdir()):
+            if p.is_file() and not p.name.startswith("."):
+                h.update(p.name.encode() + b"\0" + p.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def compute_keys(components):
@@ -82,7 +91,7 @@ def compute_keys(components):
 
 def work_tree_needs(component):
     steps = " ".join(component.get("steps", []))
-    return set(re.findall(r"\$GC_WORK/([a-z0-9-]+)", steps)) - {component["id"]}
+    return set(re.findall(r"\$\{?GC_WORK\}?/([A-Za-z0-9_-]+)", steps)) - {component["id"]}
 
 
 def group_key(keys, group):
@@ -121,6 +130,7 @@ def main(argv):
         for cid, k in keys.items():
             print(cid, k)
     elif argv[:1] == ["outputs"]:
+        print(f"llvm_key={keys['llvm']}")
         for group, members in GROUPS.items():
             print(f"{group}_key={group_key(keys, group)}")
             print(f"{group}_paths<<GC_PATHS")

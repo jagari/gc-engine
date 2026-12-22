@@ -209,7 +209,8 @@
         "freetype",
         "gnutls",
         "ffmpeg",
-        "gstreamer"
+        "gstreamer",
+        "vulkan-loader"
       ]
     },
     {
