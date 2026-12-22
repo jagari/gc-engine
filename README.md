@@ -37,8 +37,9 @@ in lexical order. With `GC_CCACHE=ccache` set, Wine compiles through ccache.
 Tag `vX.Y.Z` → GitHub Actions builds everything on macOS and publishes `gc-engine-wine-<tag>.tar.xz`,
 `gc-engine-dxmt-<tag>.tar.xz`, `SHA256SUMS` and `gc-engine.json` (what each archive installs, size, sha256).
 Pushes to main that change a build input run the same build without releasing, to refresh the caches a tag build
-reads: components whose inputs did not change are restored instead of rebuilt (`scripts/ci_cache.py`), and Wine
-recompiles only changed files (ccache). Push main before the tag, and let that run finish, for the fastest release.
+reads: unchanged components (including LLVM) are restored instead of rebuilt (`scripts/ci_cache.py`), caches are saved
+only from main, and Wine recompiles only changed files through ccache (saved only when there are cache misses, checked
+against the real compiler/SDK versions). Push main before the tag, and let that run finish, for the fastest release.
 
 ## Video (Media Foundation)
 Wine 11 plays video with two host libraries, both built here for x86_64 and bundled in the Wine archive:

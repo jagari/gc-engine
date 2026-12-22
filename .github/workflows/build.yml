@@ -29,8 +29,6 @@ jobs:
       GC_CCACHE: ccache
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
-      # Homebrew's compilers get a new mtime on every runner: compare them by content.
-      CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 4G
       SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
     steps:
@@ -43,20 +41,24 @@ jobs:
           sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode*.app' | sort -V | tail -1)"
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
           ./build_gc_engine.sh --check
+          clang_ver="$(clang --version | head -1)"
+          sdk_ver="$(xcrun --show-sdk-version)"
+          mingw64_ver="$(x86_64-w64-mingw32-gcc -dumpfullversion -dumpversion)"
+          mingw32_ver="$(i686-w64-mingw32-gcc -dumpfullversion -dumpversion)"
+          echo "CCACHE_COMPILERCHECK=string:${clang_ver};sdk=${sdk_ver};mingw64=${mingw64_ver};mingw32=${mingw32_ver}" >> "$GITHUB_ENV"
 
       - name: Cache keys
         id: keys
         run: |
-          echo "llvm=$(python3 -c 'import json,hashlib;c=[x for x in json.load(open("manifest.json"))["components"] if x["id"]=="llvm"][0];print(hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:16])')" >> "$GITHUB_OUTPUT"
           python3 -I scripts/ci_cache.py outputs >> "$GITHUB_OUTPUT"
           python3 -I scripts/ci_cache.py keys
 
-      - name: Cache LLVM (x86_64, build-time only)
+      - name: Restore LLVM (x86_64, build-time only)
         id: cache-llvm
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: out/llvm
-          key: gc-llvm-${{ steps.keys.outputs.llvm }}
+          key: gc-llvm-${{ steps.keys.outputs.llvm_key }}
 
       - name: Restore Wine's libraries (deps)
         id: cache-deps
@@ -80,6 +82,7 @@ jobs:
           restore-keys: gc-ccache-wine-
 
       - name: Build
+        id: build
         run: |
           groups=()
           [ "${{ steps.cache-deps.outputs.cache-hit }}" = true ] && groups+=(deps)
@@ -91,9 +94,18 @@ jobs:
           ccache -z >/dev/null
           ./build_gc_engine.sh --apply "$@"
           ccache -s
+          misses="$(ccache --print-stats | awk '$1 == "cache_miss" { print $2; found = 1 } END { if (!found) print 1 }')"
+          echo "ccache_misses=${misses}" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test (Wine starts; msync synchronization works; Media Foundation decodes a video)
         run: ./scripts/smoke_test.sh "$GC_ENGINE_OUT_DIR"
+
+      - name: Save LLVM (x86_64, build-time only)
+        if: env.SAVE_CACHES == 'true' && steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: out/llvm
+          key: gc-llvm-${{ steps.keys.outputs.llvm_key }}
 
       - name: Save Wine's libraries (deps)
         if: env.SAVE_CACHES == 'true' && steps.cache-deps.outputs.cache-hit != 'true'
@@ -110,7 +122,7 @@ jobs:
           key: gc-vk-${{ steps.keys.outputs.vk_key }}
 
       - name: Save Wine's compiler cache
-        if: env.SAVE_CACHES == 'true'
+        if: env.SAVE_CACHES == 'true' && steps.build.outputs.ccache_misses != '0'
         uses: actions/cache/save@v5
         with:
           path: .ccache
