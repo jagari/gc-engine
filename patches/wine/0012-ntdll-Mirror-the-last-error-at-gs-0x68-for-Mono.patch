@@ -1,0 +1,124 @@
+From: GameChannel
+Subject: [PATCH] ntdll: Mirror the last error at %gs:0x68 for Mono on macOS.
+
+On macOS %gs is the pthread TSD, not the TEB (Wine mirrors only Self, the TLS pointer and the PEB there),
+so %gs:0x68 is not TEB.LastErrorValue: it is the slot macOS libc keeps gmtime()'s buffer in. Mono's JIT
+reads the last error straight from %gs:0x68 (Marshal.GetLastWin32Error after a SetLastError P/Invoke),
+so every Unity (Mono) game saw garbage or 0 there: File.Delete of a missing file throws, File.Exists can
+answer True for a missing file. Core Keeper then fails every save write whose .pugbackup is missing
+("Write failed: 성공", HRESULT 0x80070000) and never stores newer Steam Cloud saves.
+
+SetLastError (the inline one in winbase.h used by Wine's own DLLs, and ntdll's PE and Unix versions)
+also writes %gs:0x68; elsewhere %gs is the TEB and that is the same field. gmtime() is redirected to
+gmtime_r() as localtime() already is (patch 0008), and the slot is cleared at thread exit so macOS does
+not free() it. Same approach as CrossOver's handling of the PEB slot.
+
+---
+diff --git a/dlls/ntdll/error.c b/dlls/ntdll/error.c
+index 5412b19..5bb6e21 100644
+--- a/dlls/ntdll/error.c
++++ b/dlls/ntdll/error.c
+@@ -107,6 +107,17 @@ DWORD WINAPI RtlGetLastWin32Error(void)
+     return NtCurrentTeb()->LastErrorValue;
+ }
+ 
++/* GameChannel: on macOS %gs is the pthread TSD, not the TEB, so %gs:0x68 is not TEB.LastErrorValue.
++ * Mono's JIT reads the last error straight from %gs:0x68 (Marshal.GetLastWin32Error), so mirror it
++ * there. Elsewhere %gs is the TEB and this writes the same field again. */
++static inline void set_last_error( DWORD err )
++{
++    NtCurrentTeb()->LastErrorValue = err;
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    __asm__ volatile ("movl %0,%%gs:0x68" :: "r" (err) : "memory");
++#endif
++}
++
+ /***********************************************************************
+  *      RtlSetLastWin32Error (NTDLL.@)
+  *      RtlRestoreLastWin32Error (NTDLL.@)
+@@ -121,7 +132,7 @@ DWORD WINAPI RtlGetLastWin32Error(void)
+  */
+ void WINAPI RtlSetLastWin32Error( DWORD err )
+ {
+-    NtCurrentTeb()->LastErrorValue = err;
++    set_last_error( err );
+ }
+ 
+ /***********************************************************************
+@@ -137,5 +148,5 @@ void WINAPI RtlSetLastWin32Error( DWORD err )
+  */
+ void WINAPI RtlSetLastWin32ErrorAndNtStatusFromNtStatus( NTSTATUS status )
+ {
+-    NtCurrentTeb()->LastErrorValue = RtlNtStatusToDosError( status );
++    set_last_error( RtlNtStatusToDosError( status ) );
+ }
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 0fb7c59..69dfb1a 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2433,4 +2433,8 @@ void WINAPI RtlSetLastWin32Error( DWORD err )
+     if (wow_teb) wow_teb->LastErrorValue = err;
+ #endif
+     teb->LastErrorValue = err;
++#if defined(__APPLE__) && defined(__x86_64__)
++    /* GameChannel: mirror at %gs:0x68 for Mono's JIT (see RtlSetLastWin32Error in error.c). */
++    __asm__ volatile ("movl %0,%%gs:0x68" :: "r" (err) : "memory");
++#endif
+ }
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 6bfca82..2560eec 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1997,6 +1997,13 @@ static struct tm *my_localtime( const time_t *timep )
+     return localtime_r( timep, &localtime_tls );
+ }
+ 
++/* GameChannel: likewise gmtime() keeps its buffer at %gs:0x68, where the last error is mirrored. */
++static __thread struct tm gmtime_tls;
++static struct tm *my_gmtime( const time_t *timep )
++{
++    return gmtime_r( timep, &gmtime_tls );
++}
++
+ static void hook( void *to_hook, const void *replace )
+ {
+     struct hooked_function
+@@ -2045,6 +2052,7 @@ static void start_main_thread(void)
+ 
+ #if defined(__APPLE__) && defined(__x86_64__)
+     hook( localtime, my_localtime );
++    hook( gmtime, my_gmtime );
+ #endif
+     server_init_process_done();
+ }
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index b42b09d..d58c3b7 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1116,6 +1116,10 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+     __asm__ volatile (".byte 0x65\n\tmovq %q0,%c1"
+                       :
+                       : "r" (NULL), "n" (FIELD_OFFSET(TEB, Peb)));
++    /* GameChannel: and the last error mirrored into gmtime()'s field. */
++    __asm__ volatile (".byte 0x65\n\tmovq %q0,%c1"
++                      :
++                      : "r" (NULL), "n" (FIELD_OFFSET(TEB, LastErrorValue)));
+ #endif
+ 
+     pthread_exit( UIntToPtr(status) );
+diff --git a/include/winbase.h b/include/winbase.h
+index 0213b40..d75bc8b 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -2701,6 +2701,11 @@ static FORCEINLINE HANDLE WINAPI GetProcessHeap(void)
+ static FORCEINLINE void WINAPI SetLastError( DWORD err )
+ {
+     *(DWORD *)((void **)NtCurrentTeb() + 13) = err;
++#if defined(__x86_64__) && !defined(__arm64ec__) && defined(__GNUC__)
++    /* GameChannel: on macOS %gs is not the TEB; mirror the last error at %gs:0x68, where Mono's JIT
++     * reads it (see RtlSetLastWin32Error in dlls/ntdll/error.c). */
++    __asm__ volatile ("movl %0,%%gs:0x68" :: "r" (err) : "memory");
++#endif
+ }
+ 
+ #else  /* __WINESRC__ */
