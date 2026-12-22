@@ -19,6 +19,7 @@ It is the engine used by GameChannel; releases are downloaded and installed by t
 | `wine/0010` win32u: `EnableMouseInPointer` | Unity 6 games (R.E.P.O.) read mouse buttons only from `WM_POINTER` messages; without it clicks never arrive. Backport of upstream 71b686ce9f (wine-11.3) |
 | `wine/0011` winemac: `NSTextInput` | With `NSTextInputClient` the macOS Korean input method commits the first key after a 한/영 switch instead of composing it. Backport of upstream 6725f8d94f (wine-11.21) |
 | `wine/0012` ntdll: last error at `%gs:0x68` | On macOS `%gs` is not the TEB, and Mono's JIT reads the last error from `%gs:0x68`: Unity games saw a wrong error code (`File.Delete` of a missing file throws, `File.Exists` can be wrong; Core Keeper could not store Steam Cloud saves). SetLastError mirrors it there; `gmtime()`, which uses that slot, goes to `gmtime_r()` |
+| `wine/0013` ntdll: harden `%gs:0x68` & hooks | Unix `RtlSetLastWin32Error` and `init_syscall_frame` zero-extend all 8 bytes at `%gs:0x68` (`movq`), and `localtime()`/`gmtime()` hooks install before `apple_main_thread()` spawns the Wine thread |
 | `dxmt/0001`–`0002` | Build fixes for GCC 16 and the current Metal toolchain |
 | `dxmt/0003` | dxgi `WaitForVBlank` waits for the display refresh |
 

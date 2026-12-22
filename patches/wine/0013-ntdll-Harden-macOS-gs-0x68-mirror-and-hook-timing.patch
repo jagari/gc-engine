@@ -1,0 +1,69 @@
+From: GameChannel
+Subject: [PATCH] ntdll: Harden macOS %gs:0x68 mirror and hook timing.
+
+Follow-up to patch 0012 for macOS x86_64:
+- Write the full 8-byte TSD slot (%gs:0x68..0x6f) zero-extended with movq in
+  Unix RtlSetLastWin32Error and initialize it to teb->LastErrorValue in
+  init_syscall_frame, so upper 32 bits are always 0 (PE-side SetLastError keeps
+  4-byte movl so non-macOS TEB.CountOfOwnedCriticalSections at 0x6c is untouched).
+- Install the localtime() and gmtime() hooks in __wine_main before
+  apple_main_thread() starts a second thread, avoiding a concurrent patch race
+  with Thread 0's CFRunLoop and preventing pre-hook libc TSD registration.
+
+---
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 69dfb1a..57db938 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -2434,7 +2434,8 @@ void WINAPI RtlSetLastWin32Error( DWORD err )
+ #endif
+     teb->LastErrorValue = err;
+ #if defined(__APPLE__) && defined(__x86_64__)
+-    /* GameChannel: mirror at %gs:0x68 for Mono's JIT (see RtlSetLastWin32Error in error.c). */
+-    __asm__ volatile ("movl %0,%%gs:0x68" :: "r" (err) : "memory");
++    /* GameChannel: mirror at %gs:0x68 for Mono's JIT (see RtlSetLastWin32Error in error.c).
++     * Write the full 8-byte TSD slot zero-extended so the upper 32 bits stay 0. */
++    __asm__ volatile ("movq %0,%%gs:0x68" :: "r" ((ULONG_PTR)err) : "memory");
+ #endif
+ }
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 2560eec..bb6791f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2049,11 +2049,6 @@ static void start_main_thread(void)
+     load_ntdll();
+     load_wow64_ntdll( main_image_info.Machine );
+     load_apiset_dll();
+-
+-#if defined(__APPLE__) && defined(__x86_64__)
+-    hook( localtime, my_localtime );
+-    hook( gmtime, my_gmtime );
+-#endif
+     server_init_process_done();
+ }
+ 
+@@ -2428,6 +2423,12 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+     virtual_init();
+     init_environment();
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++    /* GameChannel: install before apple_main_thread() spawns a second thread so the
++     * 16-byte trampoline write is single-threaded and no CFRunLoop call runs unhooked. */
++    hook( localtime, my_localtime );
++    hook( gmtime, my_gmtime );
++#endif
+ #ifdef __APPLE__
+     apple_main_thread();
+ #endif
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 7f20fe2..1a29183 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2895,6 +2895,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend,
+     __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Tib.Self), "n" (FIELD_OFFSET(TEB, Tib.Self)));
+     __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->ThreadLocalStoragePointer), "n" (FIELD_OFFSET(TEB, ThreadLocalStoragePointer)));
+     __asm__ volatile ("movq %0,%%gs:%c1" :: "r" (teb->Peb), "n" (FIELD_OFFSET(TEB, Peb)));
++    __asm__ volatile ("movq %0,%%gs:%c1" :: "r" ((ULONG_PTR)teb->LastErrorValue), "n" (FIELD_OFFSET(TEB, LastErrorValue)));
+     thread_data->pthread_teb = mac_thread_gsbase();
+     /* alloc_tls_slot() needs to poke a value to an address relative to each
+        thread's gsbase.  Have each thread record its gsbase pointer into its
